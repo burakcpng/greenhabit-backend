@@ -24,7 +24,8 @@ RATE_LIMITS = {
     "follow": {"requests": 30, "window_seconds": 3600},           # 30 follows/hour
     "unfollow": {"requests": 30, "window_seconds": 3600},         # 30 unfollows/hour
     "invitation_send": {"requests": 10, "window_seconds": 86400}, # 10 invites/day
-    "task_share": {"requests": 20, "window_seconds": 3600},       # 20 shares/hour
+    "task_share": {"requests": 20, "window_seconds": 3600},       # 20 shares/hour (all share kinds)
+    "ai_generate": {"requests": 30, "window_seconds": 3600},      # 30 suggestion batches/hour
     "like": {"requests": 60, "window_seconds": 3600},              # 60 likes/hour
     "report": {"requests": 5, "window_seconds": 3600},             # 5 reports/hour
 }

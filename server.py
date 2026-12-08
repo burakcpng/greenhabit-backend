@@ -1398,8 +1398,12 @@ async def update_preferences(
 # ======================== AI ROUTES ========================
 
 @api.post("/ai/generate-tasks")
-async def generate_ai_tasks(tz: Optional[str] = Query(None)):
-    """Generate random eco-friendly tasks from different categories"""
+async def generate_ai_tasks(
+    tz: Optional[str] = Query(None),
+    user_id: str = Depends(get_current_user)  # authenticated like the other task endpoints
+):
+    """Generate random task suggestions from different categories"""
+    check_rate_limit(user_id, "ai_generate")
     # v1.5 TZ fix: with a valid tz the suggested date is the user's today;
     # without it the legacy server date is kept.
     from habit_system import resolve_tz
