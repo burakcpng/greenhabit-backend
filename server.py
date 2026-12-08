@@ -15,7 +15,6 @@ from db import get_db, sanitize_doc, sanitize_docs
 # Import external data files
 from task_templates import TASK_POOL, parse_co2_impact
 
-from learning_content import LEARNING_ARTICLES
 from utils.text_safety import ProfanityFilter # ✅ Apple Guideline 1.2 Compliance
 from auth_system import AuthSystem, get_current_user, is_moderator # ✅ NEW Secure Auth
 from rate_limiter import check_rate_limit, check_toggle_cooldown, check_ip_rate_limit  # ✅ Security: Rate Limiting
@@ -1406,29 +1405,6 @@ async def update_preferences(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to update preferences: {str(e)}")
-
-# ======================== LEARNING ROUTES ========================
-
-@api.get("/learning")
-async def get_learning(category: Optional[str] = Query(None)):
-    try:
-        db = get_db()
-        
-        count = db.learning.count_documents({})
-        if count == 0:
-            # Use imported learning articles
-            db.learning.insert_many(LEARNING_ARTICLES)
-        
-        query = {}
-        if category:
-            query["category"] = category
-        
-        items = list(db.learning.find(query).limit(100))
-        return sanitize_docs(items)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch learning content: {str(e)}")
 
 # ======================== AI ROUTES ========================
 
