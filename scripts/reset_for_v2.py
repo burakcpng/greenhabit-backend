@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-One-off database cleanup for the v2 overhaul (step 1: CO₂ and Learn removed).
+One-off database cleanup for the v2 overhaul (CO₂/Learn removed, challenges added).
 
 Always (with --confirm):
   drops the collections nothing uses any more:
@@ -12,9 +12,12 @@ Always (with --confirm):
 
 With --wipe-user-data (and --confirm), also starts everyone fresh:
   deletes all documents in tasks, habits, habit_completions, task_likes,
-  task_adds, task_shares, team_task_shares;
-  resets every user_profiles document: totalPoints 0, level 1,
-  tasksCompleted 0, unlockedAchievements [], streaks 0.
+  task_adds, task_shares, team_task_shares, user_challenges (everyone's
+  challenge lists) and points_ledger (all points);
+  deletes user-created challenges (scope "user"). The general catalog and
+  team challenges are NEVER deleted;
+  resets every user_profiles document: unlockedAchievements [], streaks 0,
+  and removes the pre-v2 point fields (totalPoints, level, tasksCompleted).
   Accounts, display names, bios, follows, privacy, blocks, teams, team
   members, invitations and device tokens are kept. streakVersion is kept on
   purpose: it is the streak write guard (compare-and-swap counter).
@@ -50,12 +53,17 @@ WIPE_COLLECTIONS = [
     "task_adds",
     "task_shares",
     "team_task_shares",
+    "user_challenges",      # v2: everyone's challenge lists
+    "points_ledger",        # v2: all points
 ]
 
+# v2: only user-created challenges are user data; catalog and team challenges stay.
+USER_CHALLENGES_FILTER = {"scope": "user"}
+
+# Pre-v2 point fields: points now live only in the ledger.
+PROFILE_LEGACY_FIELDS = ("totalPoints", "level", "tasksCompleted", "totalTasksCompleted")
+
 PROFILE_RESET = {
-    "totalPoints": 0,
-    "level": 1,
-    "tasksCompleted": 0,
     "unlockedAchievements": [],
     "currentStreak": 0,
     "longestStreak": 0,
@@ -83,6 +91,12 @@ def plan_actions(db, wipe_user_data: bool) -> List[Dict]:
                 "exists": name in existing,
             })
         actions.append({
+            "kind": "delete_user_challenges",
+            "collection": "challenges",
+            "count": db["challenges"].count_documents(USER_CHALLENGES_FILTER) if "challenges" in existing else 0,
+            "exists": "challenges" in existing,
+        })
+        actions.append({
             "kind": "reset_profiles",
             "collection": "user_profiles",
             "count": db["user_profiles"].count_documents({}) if "user_profiles" in existing else 0,
@@ -99,6 +113,8 @@ def describe(action: Dict) -> str:
         return f"  - DROP collection {name} ({count} documents)"
     if action["kind"] == "delete_all":
         return f"  - DELETE all {count} documents in {name} (collection and indexes kept)"
+    if action["kind"] == "delete_user_challenges":
+        return f"  - DELETE {count} user-created challenges (catalog and team challenges kept)"
     return f"  - RESET points, level, achievements and streaks on {count} {name} documents"
 
 
@@ -111,8 +127,11 @@ def apply_actions(db, actions: List[Dict]) -> None:
             db.drop_collection(name)
         elif action["kind"] == "delete_all":
             db[name].delete_many({})
+        elif action["kind"] == "delete_user_challenges":
+            db[name].delete_many(dict(USER_CHALLENGES_FILTER))
         elif action["kind"] == "reset_profiles":
-            db[name].update_many({}, {"$set": dict(PROFILE_RESET)})
+            db[name].update_many({}, {"$set": dict(PROFILE_RESET),
+                                      "$unset": {field: "" for field in PROFILE_LEGACY_FIELDS}})
         print(f"  done: {describe(action).strip()}")
 
 

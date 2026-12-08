@@ -452,7 +452,7 @@ class TestResetScript:
             assert seeded[name].count_documents({}) == 0
         profile = seeded.user_profiles.find_one({"userId": "u1"})
         assert profile["displayName"] == "Kept"
-        assert (profile["totalPoints"], profile["level"], profile["tasksCompleted"]) == (0, 1, 0)
+        assert not {"totalPoints", "level", "tasksCompleted"} & set(profile)     # pre-v2 point fields removed
         assert profile["unlockedAchievements"] == [] and profile["currentStreak"] == 0
         assert profile["lastCompletedLocalDate"] is None
         assert profile["streakVersion"] == 7        # streak write guard untouched

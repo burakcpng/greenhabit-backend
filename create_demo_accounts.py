@@ -5,6 +5,10 @@ Creates two demo accounts for App Store review.
 Idempotent — safe to run multiple times. Uses deterministic, stable user IDs
 so repeated runs update existing data rather than creating orphaned records.
 
+v2: points come only from completed challenges. Each demo account gets
+completed catalog challenges (with points-ledger entries) plus some plain
+completed tasks (no points). Run scripts/seed_challenges.py --confirm first.
+
 Usage:
     MONGO_URL="..." DB_NAME="GreenHabit_db" python create_demo_accounts.py
 """
@@ -70,7 +74,7 @@ TASKS_A = [
     ("food_cooking",      "Pack a zero-waste lunch",          8, 28),
     ("travel_culture", "Work from home",                  9, 29),
 ]
-TOTAL_POINTS_A = 450  # Bonus-adjusted
+DEMO_CHALLENGES_A = [f"G{i}" for i in range(1, 31)]    # catalog keys completed by A
 
 TASKS_B = [
     ("social_home",    "Turn off standby electronics",  10, 0),
@@ -89,10 +93,42 @@ TASKS_B = [
     ("travel_culture", "Cycle to grocery store",         10, 13),
     ("food_cooking",      "Buy seasonal vegetables",         8, 14),
 ]
-TOTAL_POINTS_B = sum(t[2] for t in TASKS_B)
+DEMO_CHALLENGES_B = [f"G{i}" for i in range(31, 46)]   # catalog keys completed by B
 
 
-def create_user(user_id, email, username, password_hash, created_at, total_points, tasks_data,
+def complete_demo_challenges(user_id, seed_keys):
+    """Completed catalog challenges + ledger entries, idempotent (deterministic ids/keys)."""
+    import challenge_system
+    import points_ledger
+
+    total = 0
+    for days_ago, key in enumerate(seed_keys):
+        challenge = db.challenges.find_one({"scope": "global", "seedKey": key})
+        if not challenge:
+            raise SystemExit(f"Catalog challenge {key} not found: run scripts/seed_challenges.py --confirm first.")
+        completed_at = NOW - timedelta(days=days_ago)
+        instance = challenge_system._new_instance(challenge, user_id, completed_at)
+        instance.update({
+            "id": f"{user_id}-challenge-{key}",
+            "status": "completed",
+            "completedAt": completed_at,
+            "completionLocalDate": completed_at.strftime("%Y-%m-%d"),
+            "timezoneIdentifier": "UTC",
+            "pointsAwarded": instance["points"],
+        })
+        db.user_challenges.update_one({"userId": user_id, "challengeId": challenge["id"], "cycle": 0},
+                                      {"$setOnInsert": instance}, upsert=True)
+        stored = db.user_challenges.find_one({"userId": user_id, "challengeId": challenge["id"], "cycle": 0})
+        entry, _ = points_ledger.record_entry(
+            db, user_id=user_id, amount=int(stored.get("pointsAwarded") or 0),
+            reason=points_ledger.REASON_CHALLENGE_COMPLETION,
+            idempotency_key=points_ledger.completion_key(stored["id"]),
+            refs=points_ledger.completion_refs(stored), created_at=stored["completedAt"])
+        total += entry["amount"]
+    return total
+
+
+def create_user(user_id, email, username, password_hash, created_at, challenge_keys, tasks_data,
                 is_moderator=False):
     """Idempotent upsert — safe to call multiple times."""
 
@@ -123,11 +159,9 @@ def create_user(user_id, email, username, password_hash, created_at, total_point
             "userId": user_id,
             "displayName": username,
             "bio": "Demo account for App Store review",
-            "totalPoints": total_points,
-            "tasksCompleted": len(tasks_data),
-            "level": max(1, total_points // 100),
             "createdAt": created_at,
-        }},
+        },
+         "$unset": {"totalPoints": "", "tasksCompleted": "", "level": ""}},   # v2: points live in the ledger
         upsert=True,
     )
 
@@ -182,11 +216,13 @@ def create_user(user_id, email, username, password_hash, created_at, total_point
             upsert=True,
         )
 
-    print(f"✅ Upserted account: {username} ({email})  |  points={total_points}  |  tasks={len(tasks_data)}")
+    total_points = complete_demo_challenges(user_id, challenge_keys)
+    print(f"✅ Upserted account: {username} ({email})  |  points={total_points}  |  "
+          f"challenges={len(challenge_keys)}  |  tasks={len(tasks_data)}")
 
 
-create_user(USER_A_ID, USER_A_EMAIL, USER_A_USERNAME, PASSWORD_HASH, CREATED_A, TOTAL_POINTS_A, TASKS_A, is_moderator=True)
-create_user(USER_B_ID, USER_B_EMAIL, USER_B_USERNAME, PASSWORD_HASH, CREATED_B, TOTAL_POINTS_B, TASKS_B)
+create_user(USER_A_ID, USER_A_EMAIL, USER_A_USERNAME, PASSWORD_HASH, CREATED_A, DEMO_CHALLENGES_A, TASKS_A, is_moderator=True)
+create_user(USER_B_ID, USER_B_EMAIL, USER_B_USERNAME, PASSWORD_HASH, CREATED_B, DEMO_CHALLENGES_B, TASKS_B)
 
 # Verify the accounts can be looked up
 a = db.users.find_one({"userId": USER_A_ID})
