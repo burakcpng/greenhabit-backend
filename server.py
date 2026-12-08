@@ -328,39 +328,82 @@ def login_with_google(payload: GoogleLoginPayload):
 
 class DevLoginPayload(BaseModel):
     userId: str = Field(..., min_length=1, max_length=100)
-    displayName: Optional[str] = None
+    displayName: Optional[str] = Field(None, max_length=50)
 
-@api.post("/auth/dev-login")
-def dev_login(payload: DevLoginPayload):
+
+def _is_production() -> bool:
+    """
+    True when the server runs in production. Two independent signals; either one is enough:
+      - RENDER: set automatically by Render on every service, so the hosted backend
+        counts as production even if nobody configures anything.
+      - ENVIRONMENT=production (any case): an explicit switch for any other host.
+    """
+    if os.getenv("RENDER"):
+        return True
+    return os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+
+
+def _dev_login_enabled() -> bool:
+    """Dev login needs DEV_MODE to be exactly "1" AND a non-production environment."""
+    return os.getenv("DEV_MODE") == "1" and not _is_production()
+
+
+# Hidden from /docs and /openapi.json, and registered for every method so that,
+# when disabled, it answers exactly like a path that does not exist (404 for any
+# method, never a 405 that would reveal the route).
+_ALL_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+
+@api.api_route("/auth/dev-login", methods=_ALL_METHODS, include_in_schema=False)
+async def dev_login(request: Request):
     """
     Simulator-only login bypass. Skips Apple token verification.
-    SECURITY: Only available when DEV_MODE=1 environment variable is set.
-    Never set DEV_MODE on production deployments.
+
+    SECURITY:
+      - Enabled only with DEV_MODE == "1" outside production (see _dev_login_enabled).
+        Otherwise every request gets 404, before the body is even read, so a
+        missing or malformed body can't reveal the route through a 422.
+      - Only dev accounts: creates or logs into users marked isDevAccount=True /
+        auth_type="dev". A userId that belongs to any other account (Apple, Google,
+        email, or a profile without a dev marker) is refused.
     """
-    if not os.getenv("DEV_MODE"):
-        raise HTTPException(status_code=403, detail="Dev login is disabled")
+    if not _dev_login_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    if request.method != "POST":
+        raise HTTPException(status_code=405, detail="Method Not Allowed")
+
+    try:
+        payload = DevLoginPayload(**(await request.json()))
+    except Exception:
+        raise HTTPException(status_code=422, detail="Body must be JSON with userId (1-100 chars)")
 
     try:
         db = get_db()
         dev_user_id = payload.userId
         current_time = datetime.utcnow()
 
-        # Upsert user record
         user = db.users.find_one({"userId": dev_user_id})
+        if user is not None and user.get("isDevAccount") is not True:
+            raise HTTPException(status_code=403, detail="This userId belongs to a real account")
+        if user is None and db.user_profiles.find_one({"userId": dev_user_id}) is not None:
+            # A profile without a users record is never a dev account: don't adopt it.
+            raise HTTPException(status_code=403, detail="This userId belongs to a real account")
 
-        if not user:
+        if user is None:
             db.users.insert_one({
                 "userId": dev_user_id,
-                "appleUserId": dev_user_id,
+                "appleUserId": None,
+                "auth_type": "dev",
+                "isDevAccount": True,          # the marker every dev login checks
                 "displayName": payload.displayName or f"Test {dev_user_id}",
                 "createdAt": current_time,
                 "lastLogin": current_time,
                 "isVerified": True
             })
-            print(f"🧪 Dev: Created test user '{dev_user_id}'")
+            print(f"🧪 Dev: Created dev account '{dev_user_id}'")
         else:
             db.users.update_one(
-                {"userId": dev_user_id},
+                {"userId": dev_user_id, "isDevAccount": True},
                 {"$set": {"lastLogin": current_time}}
             )
             print(f"🧪 Dev: Welcome back '{dev_user_id}'")
@@ -372,6 +415,7 @@ def dev_login(payload: DevLoginPayload):
                 "userId": dev_user_id,
                 "displayName": payload.displayName or f"Test {dev_user_id}",
                 "bio": "",
+                "isDevAccount": True,
                 "createdAt": current_time
             }},
             upsert=True
@@ -391,7 +435,7 @@ def dev_login(payload: DevLoginPayload):
         raise
     except Exception as e:
         print(f"❌ Dev login failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Dev login failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Dev login failed")
 
 # ======================== EMAIL AUTH ========================
 
