@@ -302,174 +302,95 @@ def sync_user_points(db, user_id: str):
 
 # ======================== ACHIEVEMENT CHECK ========================
 
+# Achievements that depend on the old eco categories. They stay defined (and
+# visible as locked) but can't be unlocked until the achievement copy is
+# rewritten in a later step.
+UNREACHABLE_ACHIEVEMENTS = frozenset({
+    "energy_specialist", "water_specialist", "waste_specialist", "transport_specialist", "eco_generalist",
+})
+
+
 def check_new_achievements(db, user_id: str, current_streak: int = 0, tz_id: str = "UTC") -> List[Dict]:
     """
-    Check if user unlocked any new achievements
-    Returns list of newly unlocked achievements
-    
-    Args:
-        current_streak: Pre-calculated streak from streak_system
+    v2: unlock achievements from completed CHALLENGES (user_challenges), the
+    activity streak and team activity. Achievements give no points: this only
+    records unlocks and never writes totalPoints (points live in the ledger).
+    Returns the newly unlocked achievements.
     """
-    # Get user's existing achievements
+    import zoneinfo
+
     user_profile = db.user_profiles.find_one({"userId": user_id})
-    
     if not user_profile:
-        # Create profile if doesn't exist
-        user_profile = {
-            "userId": user_id,
-            "unlockedAchievements": [],
-            "totalPoints": 0,
-            "level": 1,
-            "createdAt": datetime.utcnow()
-        }
+        user_profile = {"userId": user_id, "unlockedAchievements": [], "createdAt": datetime.utcnow()}
         db.user_profiles.insert_one(user_profile)
-    
     unlocked = set(user_profile.get("unlockedAchievements", []))
-    new_achievements = []
-    
-    # Get user stats
-    user_tasks = list(db.tasks.find({
-        "userId": user_id,
-        "isCompleted": True
-    }))
-    total_tasks = len(user_tasks)
-    
-    # Use provided streak (no redundant DB call)
-    
-    # Calculate points from tasks
-    task_points = 0
-    for t in user_tasks:
-        try:
-            task_points += int(t.get("earnedPoints", t.get("points", 0)))
-        except (ValueError, TypeError):
-            pass
-    
-    # Count tasks by category
-    energy_tasks = sum(1 for t in user_tasks if t.get("category") == "Energy")
-    water_tasks = sum(1 for t in user_tasks if t.get("category") == "Water")
-    waste_tasks = sum(1 for t in user_tasks if t.get("category") == "Waste")
-    transport_tasks = sum(1 for t in user_tasks if t.get("category") == "Transport")
-    
-    # Check distinct categories
-    unique_categories = {t.get("category") for t in user_tasks if t.get("category")}
-    
-    # Check today's tasks for perfect day
-    # Bug 3 fix: derive "today" from tz_id rather than UTC date.today() so users
-    # in non-UTC timezones receive the achievement correctly near midnight.
-    import zoneinfo as _zi
+
+    completed = list(db.user_challenges.find(
+        {"userId": user_id, "status": "completed"},
+        {"completedAt": 1, "completionLocalDate": 1},
+    ))
+    total = len(completed)
+
     try:
-        from datetime import datetime as _dt
-        today = _dt.now(_zi.ZoneInfo(tz_id)).date().isoformat()
+        zone = zoneinfo.ZoneInfo(tz_id or "UTC")
     except Exception:
-        today = date.today().isoformat()
-    today_tasks_list = [t for t in user_tasks if t.get("date") == today]
-    
-    all_completed_today = len(today_tasks_list) > 0  # Since we only fetched completed tasks
-    
-    # count daily tasks to check if ALL were completed (need to fetch incomplete ones too for this check strictly speaking, 
-    # but for now assuming "Perfect Day" means completed at least 3 tasks and none pending is complicated without extra query.
-    # Simplified: If user completed 3+ tasks today, award it.
-    
-    # ✅ ULTRATHINK FIX: Helper to safely extract local hour using user timezone
-    def _get_hour(completed_at) -> int:
-        """Safely extract local hour using tz_id"""
-        if completed_at is None:
-            return 12
-        import zoneinfo
-        try:
-            if isinstance(completed_at, str):
-                dt = datetime.fromisoformat(str(completed_at).replace("Z", ""))
-            else:
-                dt = completed_at
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=zoneinfo.ZoneInfo("UTC"))
-            return dt.astimezone(zoneinfo.ZoneInfo(tz_id)).hour
-        except Exception:
-            return 12
+        zone = zoneinfo.ZoneInfo("UTC")
+
+    def local_hour(completed_at) -> Optional[int]:
+        if not isinstance(completed_at, datetime):
+            return None
+        aware = completed_at if completed_at.tzinfo else completed_at.replace(tzinfo=zoneinfo.ZoneInfo("UTC"))
+        return aware.astimezone(zone).hour
+
+    days = [c.get("completionLocalDate") for c in completed if c.get("completionLocalDate")]
+    hours = [h for h in (local_hour(c.get("completedAt")) for c in completed) if h is not None]
 
     from streak_system import user_today
     try:
-        today_date = user_today(tz_id)
+        today = user_today(tz_id)
     except Exception:
-        today_date = date.today()
-    week_start_date = today_date - timedelta(days=today_date.weekday())
-    current_week_dates = set((week_start_date + timedelta(days=i)).isoformat() for i in range(7))
-    user_task_dates = set(t.get("date") for t in user_tasks)
-    is_week_warrior = current_week_dates.issubset(user_task_dates)
-            
-    # Helper for days of week
-    def _get_weekday(date_str) -> int:
-        """Get weekday from date string (0=Mon, 6=Sun)"""
+        today = date.today()
+    week_start = today - timedelta(days=today.weekday())
+    this_week = {(week_start + timedelta(days=i)).isoformat() for i in range(7)}
+
+    def weekday(day_str) -> Optional[int]:
         try:
-            return date.fromisoformat(date_str).weekday()
-        except:
-            return 0
-            
-    has_sat = any(_get_weekday(t.get("date")) == 5 for t in user_tasks)
-    has_sun = any(_get_weekday(t.get("date")) == 6 for t in user_tasks)
-            
-    # Additional DB Checks for Social Achievements
-    # Team invitations this user sent (any status). The old `invitations`
-    # collection was never written, so this achievement could not unlock.
-    invites_sent = db.team_invitations.count_documents({"inviterId": user_id})
-    # Membership lives in `team_members` (team docs have no members array).
-    is_in_team = db.team_members.count_documents({"userId": user_id}, limit=1) > 0
-    
+            return date.fromisoformat(day_str).weekday()
+        except (TypeError, ValueError):
+            return None
+
     checks = {
-        "first_task": total_tasks >= 1,
-        "task_master_10": total_tasks >= 10,
-        "task_master_50": total_tasks >= 50,
-        "task_master_100": total_tasks >= 100,
-        "energy_specialist": energy_tasks >= 10,
-        "water_specialist": water_tasks >= 10,
-        "waste_specialist": waste_tasks >= 10,
-        "transport_specialist": transport_tasks >= 10,
-        "perfect_day": len(today_tasks_list) >= 3,
+        "first_task": total >= 1,
+        "task_master_10": total >= 10,
+        "task_master_50": total >= 50,
+        "task_master_100": total >= 100,
+        "perfect_day": days.count(today.isoformat()) >= 3,
         "streak_3": current_streak >= 3,
         "streak_7": current_streak >= 7,
         "streak_30": current_streak >= 30,
-        "week_warrior": is_week_warrior,
-        "early_bird": any(_get_hour(t.get("completedAt")) < 9 for t in user_tasks if t.get("completedAt")),
-        "social_butterfly": invites_sent >= 5,
-        "team_player": is_in_team,
-        "night_owl": any(_get_hour(t.get("completedAt")) >= 22 for t in user_tasks if t.get("completedAt")),
-        "weekend_warrior": has_sat and has_sun,
-        "eco_generalist": len(unique_categories) >= 7
+        "week_warrior": this_week.issubset(set(days)),
+        "early_bird": any(h < 9 for h in hours),
+        "night_owl": any(h >= 22 for h in hours),
+        "weekend_warrior": any(weekday(d) == 5 for d in days) and any(weekday(d) == 6 for d in days),
+        # Team invitations this user sent (any status).
+        "social_butterfly": db.team_invitations.count_documents({"inviterId": user_id}) >= 5,
+        # Membership lives in team_members (team docs have no members array).
+        "team_player": db.team_members.count_documents({"userId": user_id}, limit=1) > 0,
     }
-    
-    # Find new achievements
-    for achievement_id, unlocked_condition in checks.items():
-        if unlocked_condition and achievement_id not in unlocked:
-            achievement = ACHIEVEMENTS.get(achievement_id)
-            if achievement:
-                new_achievements.append(achievement)
-                unlocked.add(achievement_id)
-    
-    # Recalculate achievement points
-    achievement_points = 0
-    for achievement_id in unlocked:
-        achievement = ACHIEVEMENTS.get(achievement_id)
-        if achievement:
-            achievement_points += achievement["points"]
-            
-    # Total Points = Task Points + Achievement Points
-    total_points = task_points + achievement_points
-    
-    # Update user profile
-    update_doc = {
-        "$set": {
-            "unlockedAchievements": list(unlocked),
-            "totalPoints": total_points,  # Idempotent update
-            "tasksCompleted": total_tasks,
-            "updatedAt": datetime.utcnow()
-        }
-    }
-    
-    db.user_profiles.update_one(
-        {"userId": user_id},
-        update_doc
-    )
-    
+    for achievement_id in UNREACHABLE_ACHIEVEMENTS:
+        checks[achievement_id] = False
+
+    new_achievements = []
+    for achievement_id, condition in checks.items():
+        if condition and achievement_id not in unlocked and achievement_id in ACHIEVEMENTS:
+            new_achievements.append(ACHIEVEMENTS[achievement_id])
+            unlocked.add(achievement_id)
+
+    if new_achievements:
+        db.user_profiles.update_one(
+            {"userId": user_id},
+            {"$set": {"unlockedAchievements": sorted(unlocked), "updatedAt": datetime.utcnow()}},
+        )
     return new_achievements
 
 # ======================== USER PROFILE ========================

@@ -713,3 +713,57 @@ def delete_instance(db, user_id: str, instance_id: str) -> None:
     result = db.user_challenges.delete_one({"id": instance_id, "userId": user_id, "status": "active"})
     if result.deleted_count == 0:
         raise ChallengeError(409, "Completed challenges stay in your history")
+
+
+# ======================== COMPLETION ========================
+
+PHOTO_REF_MAX = 300
+
+
+def complete_instance(db, user_id: str, instance_id: str, *, photo_ref: Optional[str] = None,
+                      completion_local_date: Optional[str] = None, tz_id: Optional[str] = None) -> Tuple[Dict, Dict]:
+    """
+    Self-declared, one-time completion.
+
+    1. Atomically move the instance from "active" to "completed" (only one
+       request can win; a completed instance can't be completed again).
+    2. Append the ledger entry, idempotent on challenge_completion:{instanceId}.
+       The amount is the instance's frozen `points` (0 for your own challenge).
+    If the process stopped between 1 and 2, points_ledger.repair_missing_completion_entries
+    writes the missing entry. Returns (instance, ledger_entry).
+    """
+    from datetime import datetime
+    from habit_system import HabitError, parse_date, today_for
+    import points_ledger
+
+    instance = _owned_instance(db, user_id, instance_id)       # 404 also for hidden sources
+    if instance["status"] == "completed":
+        raise ChallengeError(409, "This challenge is already completed")
+
+    if photo_ref is not None:
+        if not isinstance(photo_ref, str) or not photo_ref.strip() or len(photo_ref) > PHOTO_REF_MAX:
+            raise ChallengeError(422, f"'photoRef' must be non-empty text up to {PHOTO_REF_MAX} characters")
+    try:
+        local_date = parse_date(completion_local_date, "completionLocalDate").isoformat() \
+            if completion_local_date is not None else today_for(tz_id).isoformat()
+    except HabitError as e:
+        raise ChallengeError(e.status_code, e.detail)
+
+    now = datetime.utcnow()
+    points = int(instance.get("points") or 0)
+    result = db.user_challenges.update_one(
+        {"id": instance_id, "userId": user_id, "status": "active"},
+        {"$set": {"status": "completed", "completedAt": now, "completionLocalDate": local_date,
+                  "timezoneIdentifier": tz_id, "photoRef": photo_ref, "pointsAwarded": points,
+                  "updatedAt": now}},
+    )
+    if result.matched_count == 0:
+        raise ChallengeError(409, "This challenge is already completed")
+
+    completed = db.user_challenges.find_one({"id": instance_id})
+    entry, _ = points_ledger.record_entry(
+        db, user_id=user_id, amount=points, reason=points_ledger.REASON_CHALLENGE_COMPLETION,
+        idempotency_key=points_ledger.completion_key(instance_id),
+        refs=points_ledger.completion_refs(completed), created_at=now,
+    )
+    return completed, entry

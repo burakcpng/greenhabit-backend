@@ -132,6 +132,57 @@ def update_my_challenge(
     return _jsonable({"instance": cs.public_instance(db, instance)})
 
 
+class CompleteChallengePayload(BaseModel):
+    photoRef: Optional[str] = None             # device-only photo reference, shown only to the owner
+    completionLocalDate: Optional[str] = None  # "YYYY-MM-DD" in the user's timezone
+    timezoneIdentifier: Optional[str] = None   # IANA timezone
+
+
+@router.post("/me/challenges/{instance_id}/complete")
+def complete_my_challenge(
+    instance_id: str,
+    payload: Optional[CompleteChallengePayload] = Body(None),
+    user_id: str = Depends(get_current_user),
+):
+    """
+    One-time, self-declared completion. Points (0 for your own challenge) go to
+    the ledger; the day counts for the activity streak; achievements are checked.
+    """
+    import points_ledger
+    from habit_system import resolve_tz
+    from rewards_system import check_new_achievements
+    from streak_system import InvalidCompletionError, record_completion, safe_streak_fallback
+
+    check_rate_limit(user_id, "challenge_complete")
+    payload = payload or CompleteChallengePayload()
+    tz_id = resolve_tz(payload.timezoneIdentifier)
+    db = _db()
+    try:
+        instance, entry = cs.complete_instance(
+            db, user_id, instance_id, photo_ref=payload.photoRef,
+            completion_local_date=payload.completionLocalDate, tz_id=tz_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+
+    try:
+        streak_info = record_completion(db, user_id, instance["completionLocalDate"], tz_id or "UTC",
+                                        source="challenge")
+    except InvalidCompletionError as e:
+        print(f"⚠️ Streak validation warning (non-blocking): {e}")
+        streak_info = safe_streak_fallback(db, user_id)
+
+    new_achievements = check_new_achievements(db, user_id, streak_info.get("currentStreak", 0), tz_id or "UTC")
+    total = points_ledger.total_points(db, user_id)
+    return _jsonable({
+        "instance": cs.public_instance(db, instance),
+        "pointsAwarded": entry["amount"],
+        "totalPoints": total,
+        "level": points_ledger.level_for(total),
+        "streakInfo": streak_info,
+        "newAchievements": new_achievements,
+    })
+
+
 @router.delete("/me/challenges/{instance_id}")
 def delete_my_challenge(instance_id: str, user_id: str = Depends(get_current_user)):
     try:
