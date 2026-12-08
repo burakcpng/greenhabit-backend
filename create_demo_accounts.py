@@ -15,6 +15,8 @@ import certifi
 from datetime import datetime, timedelta
 from pymongo import MongoClient
 
+from points import clamp_points
+
 MONGO_URL = os.environ["MONGO_URL"]
 DB_NAME = os.getenv("DB_NAME", "GreenHabit_db")
 
@@ -171,10 +173,8 @@ def create_user(user_id, email, username, password_hash, created_at, total_point
                 "details": f"Demo task: {title}",
                 "category": category,
                 "date": task_date,
-                "points": points,
-                "earnedPoints": points,
-                "estimatedImpact": f"Saves ~{points * 0.05:.1f}kg CO₂",
-                "co2Kg": round(points * 0.05, 2),
+                "points": clamp_points(points),
+                "earnedPoints": clamp_points(points),
                 "isCompleted": True,
                 "completedAt": completed_at,
                 "creatorType": "user",

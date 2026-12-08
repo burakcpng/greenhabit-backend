@@ -1242,7 +1242,6 @@ def weekly_stats(tz_id: str = Query("UTC"), user_id: str = Depends(get_current_u
         daily_stats = []
         total_completed = 0
         total_points = 0
-        total_co2 = 0.0
         
         day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
         
@@ -1268,13 +1267,11 @@ def weekly_stats(tz_id: str = Query("UTC"), user_id: str = Depends(get_current_u
             
             total_completed += completed
             total_points += points
-            total_co2 += sum(t.get("co2Kg", 0.3) for t in tasks)
         
         return {
             "days": daily_stats,
             "totalCompleted": total_completed,
-            "totalPoints": total_points,
-            "co2Saved": round(total_co2, 2)
+            "totalPoints": total_points
         }
     except HTTPException:
         raise
@@ -1298,7 +1295,6 @@ def monthly_stats(tz_id: str = Query("UTC"), user_id: str = Depends(get_current_
         weeks_data = []
         total_completed = 0
         total_points = 0
-        total_co2 = 0.0
         
         current_date = month_start
         week_num = 1
@@ -1323,7 +1319,6 @@ def monthly_stats(tz_id: str = Query("UTC"), user_id: str = Depends(get_current_
             
             total_completed += completed
             total_points += points
-            total_co2 += sum(t.get("co2Kg", 0.3) for t in tasks)
             
             current_date = week_end + timedelta(days=1)
             week_num += 1
@@ -1331,8 +1326,7 @@ def monthly_stats(tz_id: str = Query("UTC"), user_id: str = Depends(get_current_
         return {
             "weeks": weeks_data,
             "totalCompleted": total_completed,
-            "totalPoints": total_points,
-            "co2Saved": round(total_co2, 2)
+            "totalPoints": total_points
         }
     except HTTPException:
         raise
@@ -3176,15 +3170,13 @@ def export_tasks_endpoint(
         
         # Calculate summary
         total_points = sum(t.get("earnedPoints", t.get("points", 0)) for t in tasks)
-        co2_saved = round(sum(t.get("co2Kg", 0.3) for t in tasks), 2)
         
         return {
             "tasks": tasks,
             "count": len(tasks),
             "year": year,
             "month": month,
-            "totalPoints": total_points,
-            "co2Saved": co2_saved
+            "totalPoints": total_points
         }
     except HTTPException:
         raise

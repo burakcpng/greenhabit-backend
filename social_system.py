@@ -24,17 +24,6 @@ def calculate_eco_score(db, user_id: str) -> int:
     return profile.get("totalPoints", 0) if profile else 0
 
 
-def calculate_total_co2_saved(db, user_id: str) -> float:
-    """Calculate total CO2 saved"""
-    pipeline = [
-        {"$match": {"userId": user_id, "isCompleted": True}},
-        {"$group": {"_id": None, "totalCo2": {"$sum": {"$ifNull": ["$co2Kg", 0.3]}}}}
-    ]
-    result = list(db.tasks.aggregate(pipeline))
-    co2_saved = result[0]["totalCo2"] if result else 0.0
-    return round(co2_saved, 2)
-
-
 # ======================== USER MANUAL TASKS (Profile Display) ========================
 
 def get_user_manual_tasks(db, user_id: str, viewer_id: Optional[str] = None, limit: int = 10) -> List[Dict]:
@@ -52,7 +41,7 @@ def get_user_manual_tasks(db, user_id: str, viewer_id: Optional[str] = None, lim
         },
         {
             "_id": 1, "id": 1, "title": 1, "details": 1, "category": 1,
-            "points": 1, "estimatedImpact": 1, "completedAt": 1,
+            "points": 1, "completedAt": 1,
             "createdAt": 1, "userId": 1, "likeCount": 1, "addCount": 1,
         }
     ).sort("createdAt", -1).limit(limit)
@@ -65,7 +54,6 @@ def get_user_manual_tasks(db, user_id: str, viewer_id: Optional[str] = None, lim
             "details": doc.get("details"),
             "category": doc.get("category", ""),
             "points": doc.get("points", 0),
-            "estimatedImpact": doc.get("estimatedImpact"),
             "completedAt": doc.get("completedAt"),
             "createdAt": doc.get("createdAt"),
             "creatorId": doc.get("userId"),
@@ -140,7 +128,7 @@ def get_created_tasks(
         query,
         {
             "_id": 1, "id": 1, "title": 1, "details": 1, "category": 1,
-            "points": 1, "estimatedImpact": 1, "completedAt": 1,
+            "points": 1, "completedAt": 1,
             "createdAt": 1, "userId": 1, "likeCount": 1, "addCount": 1,
         }
     ).sort([("createdAt", -1), ("id", -1)]).limit(limit + 1)  # +1 to detect hasMore
@@ -160,7 +148,6 @@ def get_created_tasks(
             "details": doc.get("details"),
             "category": doc.get("category", ""),
             "points": doc.get("points", 0),
-            "estimatedImpact": doc.get("estimatedImpact"),
             "completedAt": doc.get("completedAt"),
             "createdAt": created_at,
             "creatorId": doc.get("userId"),
@@ -356,9 +343,6 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
     # Calculate eco score
     eco_score = calculate_eco_score(db, user_id)
     
-    # Calculate CO2 saved
-    co2_saved = calculate_total_co2_saved(db, user_id)
-    
     # Get follower/following counts
     follower_count = db.follows.count_documents({"followedId": user_id})
     following_count = db.follows.count_documents({"followerId": user_id})
@@ -434,7 +418,6 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
         "currentStreak": streak_info["currentStreak"] if show_stats else 0,
         "longestStreak": streak_info["longestStreak"] if show_stats else 0,
         "rank": None,  # Will be filled by ranking endpoint
-        "co2Saved": co2_saved if show_stats else 0.0,
         "achievements": achievements if (privacy.get("showAchievements", True) or viewer_id == user_id) else [],
         "weeklyStats": weekly_stats,
         "manualTasks": manual_tasks,  # User-created tasks for profile discovery
@@ -454,7 +437,6 @@ def get_user_weekly_stats(db, user_id: str) -> Dict:
     daily_stats = []
     total_completed = 0
     total_points = 0
-    total_co2 = 0.0
 
     days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -470,7 +452,6 @@ def get_user_weekly_stats(db, user_id: str) -> Dict:
 
         completed = len(tasks)
         points = sum(t.get("earnedPoints", t.get("points", 0)) for t in tasks)
-        co2 = sum(t.get("co2Kg", 0.3) for t in tasks)   # Bug 1 fix: use actual co2Kg
 
         daily_stats.append({
             "day": days[i],
@@ -481,13 +462,11 @@ def get_user_weekly_stats(db, user_id: str) -> Dict:
 
         total_completed += completed
         total_points += points
-        total_co2 += co2
 
     return {
         "days": daily_stats,
         "totalCompleted": total_completed,
-        "totalPoints": total_points,
-        "co2Saved": round(total_co2, 2)
+        "totalPoints": total_points
     }
 
 
@@ -572,7 +551,6 @@ def get_task_leaderboard(
                 "details": 1,
                 "category": {"$ifNull": ["$category", ""]},
                 "points": {"$ifNull": ["$points", 0]},
-                "estimatedImpact": 1,
                 "likeCount": {"$ifNull": ["$likeCount", 0]},
                 "addCount": {"$ifNull": ["$addCount", 0]},
                 "createdAt": 1,
@@ -1223,7 +1201,6 @@ def get_tasks_for_export(db, user_id: str, year: int, month: int) -> List[Dict]:
                 "category": task.get("category", ""),
                 "date": task.get("date", ""),
                 "points": task.get("points", 0),
-                "estimatedImpact": task.get("estimatedImpact", ""),
                 "evidenceImagePath": task.get("evidenceImagePath"),
                 "evidenceImageData": task.get("evidenceImageData"),
                 "completedAt": task.get("completedAt").isoformat() if task.get("completedAt") else None
