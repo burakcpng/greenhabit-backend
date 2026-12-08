@@ -1,5 +1,5 @@
 """
-v2 step 1: CO₂ and Learn removed, interim 1-10 points, share and webhook hardening,
+v2 step 1: CO₂ and Learn removed (step 2: tasks/habits/shares carry no points), share and webhook hardening,
 fixed achievements, reset script.
 
 Runs on mongomock (pip install -r requirements-dev.txt), like test_habit_system.py.
@@ -24,7 +24,6 @@ import notification_system
 import server
 import telegram_notifications
 from auth_system import get_current_user
-from points import DEFAULT_POINTS, MAX_POINTS, MIN_POINTS, clamp_points
 from rewards_system import check_new_achievements
 
 WEBHOOK = "/api/telegram/webhook"
@@ -95,58 +94,23 @@ def assert_no_co2_keys(value):
             assert_no_co2_keys(item)
 
 
-# ======================== POINTS: clamp_points ========================
+# ======================== TASKS AND HABITS CARRY NO POINTS (v2 step 2) ========================
 
-class TestClampPoints:
-    @pytest.mark.parametrize("value, expected", [
-        (None, DEFAULT_POINTS), (1, 1), (5, 5), (10, 10),
-        (0, MIN_POINTS), (-5, MIN_POINTS), (11, MAX_POINTS), (1_000_000, MAX_POINTS),
-        ("7", 7), ("lots", DEFAULT_POINTS), (True, DEFAULT_POINTS), (7.9, 7),
-    ])
-    def test_clamp(self, value, expected):
-        assert clamp_points(value) == expected
-
-    def test_range_and_default(self):
-        assert (MIN_POINTS, MAX_POINTS, DEFAULT_POINTS) == (1, 10, 3)
-
-
-# ======================== POINTS: tasks and habits ========================
-
-class TestTaskAndHabitPoints:
-    @pytest.mark.parametrize("sent, stored", [(7, 7), (0, 1), (-5, 1), (11, 10), (99, 10), (1, 1), (10, 10)])
-    def test_task_points_are_clamped(self, db, client, sent, stored):
-        task_id = create_task(client, points=sent)["taskId"]
-        assert stored_task(db, task_id)["points"] == stored
-
-    def test_task_points_default_to_3(self, db, client):
-        task_id = create_task(client)["taskId"]
-        assert stored_task(db, task_id)["points"] == 3
-
-    def test_non_integer_points_are_rejected(self, client):
-        response = client.post("/api/tasks", json={
-            "title": "x", "details": "", "category": "physical", "points": "lots"})
-        assert response.status_code == 422
-
-    def test_task_document_has_no_co2_fields(self, db, client):
-        task_id = create_task(client, points=4, co2Kg=9.9, estimatedImpact="Saves ~9.9kg CO₂")["taskId"]
+class TestNoTaskOrHabitPoints:
+    @pytest.mark.parametrize("sent", [7, 0, 1_000_000, "lots", None])
+    def test_tasks_store_no_points_and_no_co2(self, db, client, sent):
+        fields = {} if sent is None else {"points": sent}
+        task_id = create_task(client, co2Kg=9.9, estimatedImpact="Saves ~9.9kg CO₂", **fields)["taskId"]
         doc = stored_task(db, task_id)
-        assert not (CO2_KEYS & set(doc))
-        assert doc["points"] == 4    # client co2 is ignored, points are not derived from it
+        assert "points" not in doc and not (CO2_KEYS & set(doc))
 
-    def test_habit_points_clamped_default_and_copied_to_instances(self, db, client):
-        body = {"title": "Stretch", "category": "social_home", "recurrence": {"type": "daily"}}
-        default = client.post("/api/habits?tz=UTC", json=body).json()["habit"]
-        assert default["points"] == 3 and not (CO2_KEYS & set(default))
-
-        big = client.post("/api/habits?tz=UTC", json={**body, "title": "Big", "points": 50}).json()["habit"]
-        assert big["points"] == 10
-
-        edited = client.patch(f"/api/habits/{big['id']}?tz=UTC", json={"points": 0}).json()["habit"]
-        assert edited["points"] == 1
-
+    def test_habits_and_their_instances_store_no_points(self, db, client):
+        body = {"title": "Stretch", "category": "social_home", "recurrence": {"type": "daily"}, "points": 50}
+        habit = client.post("/api/habits?tz=UTC", json=body).json()["habit"]
+        assert "points" not in habit and not (CO2_KEYS & set(habit))
         today = habit_system.today_for("UTC").isoformat()
         tasks = client.get("/api/tasks", params={"date": today, "tz": "UTC"}).json()
-        assert sorted(t["points"] for t in tasks) == [1, 3]
+        assert tasks and all("points" not in t for t in tasks)
         assert_no_co2_keys(tasks)
 
 
@@ -159,23 +123,22 @@ class TestRemovedSurface:
         ("get", "/api/calc/spend/sectors"),
         ("post", "/api/calc/transport"),
         ("post", "/api/calc/spend"),
+        ("get", "/api/stats/weekly"),
+        ("get", "/api/stats/monthly"),
     ])
     def test_endpoints_are_404(self, client, method, path):
         assert getattr(client, method)(path).status_code == 404
 
-    def test_stats_export_and_profile_have_no_co2(self, db, client, user_id):
+    def test_export_and_profile_have_no_co2(self, db, client, user_id):
         add_profile(db, user_id)
-        task_id = create_task(client, points=5, date=datetime.utcnow().date().isoformat())["taskId"]
+        task_id = create_task(client, date=datetime.utcnow().date().isoformat())["taskId"]
         db.tasks.update_one({"id": task_id}, {"$set": {"isCompleted": True, "completedAt": datetime.utcnow()}})
 
-        weekly = client.get("/api/stats/weekly").json()
-        monthly = client.get("/api/stats/monthly").json()
         now = datetime.utcnow()
         export = client.get("/api/tasks/export", params={"year": now.year, "month": now.month}).json()
         profile = client.get("/api/social/profile").json()
-        for response in (weekly, monthly, export, profile):
+        for response in (export, profile):
             assert_no_co2_keys(response)
-        assert weekly["totalPoints"] == 5
         assert export["count"] == 1 and "evidenceImageData" not in export["tasks"][0]
 
     def test_team_stats_have_no_co2(self, db, client, user_id):
@@ -207,26 +170,11 @@ class TestFriendShares:
         body.update(fields)
         return client.post("/api/shares", json=body)
 
-    @pytest.mark.parametrize("sent, stored", [(1_000_000, 10), (0, 1), (-3, 1), (6, 6), (None, 3)])
-    def test_client_points_are_clamped(self, db, client, recipient, sent, stored):
-        fields = {} if sent is None else {"points": sent}
+    @pytest.mark.parametrize("fields", [{}, {"points": 1_000_000}, {"points": 6, "taskId": "anything"}])
+    def test_shares_carry_no_points(self, db, client, recipient, fields):
         assert self.share(client, recipient, **fields).status_code == 200
-        assert db.task_shares.find_one({"recipientId": recipient})["taskPoints"] == stored
-
-    def test_owned_source_task_points_win_over_client_value(self, db, client, recipient):
-        task_id = create_task(client, points=4)["taskId"]
-        self.share(client, recipient, taskId=task_id, points=1_000_000)
-        assert db.task_shares.find_one({"recipientId": recipient})["taskPoints"] == 4
-
-    def test_someone_elses_task_id_is_not_used(self, db, client, recipient):
-        db.tasks.insert_one({"id": "foreign-task", "userId": "other-user", "points": 9})
-        self.share(client, recipient, taskId="foreign-task", points=2)
-        assert db.task_shares.find_one({"recipientId": recipient})["taskPoints"] == 2
-
-    def test_source_task_with_legacy_large_points_is_clamped(self, db, client, user_id, recipient):
-        db.tasks.insert_one({"id": "legacy-task", "userId": user_id, "points": 80})
-        self.share(client, recipient, taskId="legacy-task")
-        assert db.task_shares.find_one({"recipientId": recipient})["taskPoints"] == 10
+        doc = db.task_shares.find_one({"recipientId": recipient})
+        assert "taskPoints" not in doc and "points" not in doc
 
     @pytest.mark.parametrize("fields", [{"title": "fuck this"}, {"details": "fuck this"}])
     def test_profanity_is_rejected(self, db, client, recipient, fields):
@@ -243,7 +191,7 @@ class TestFriendShares:
         incoming = client.get("/api/shares/incoming").json()
         assert incoming["shares"] and all("photoData" not in s for s in incoming["shares"])
 
-    def test_accept_clamps_points_of_old_share_documents(self, db, client, user_id, recipient):
+    def test_accepting_an_old_share_document_gives_a_task_without_points(self, db, client, user_id, recipient):
         share_id = db.task_shares.insert_one({
             "senderId": user_id, "senderName": "Sender", "recipientId": recipient,
             "taskTitle": "Old share", "taskDetails": "", "taskCategory": "physical",
@@ -259,7 +207,7 @@ class TestFriendShares:
         response = client.patch(f"/api/shares/{share_id}/accept", params={"localDate": "2030-01-01"})
         assert response.status_code == 200, response.text
         task = stored_task(db, response.json()["taskId"])
-        assert task["points"] == 10
+        assert "points" not in task
         assert task["sharedBy"] == user_id     # set server-side from the share
         assert not ({"co2Kg", "estimatedImpact", "evidenceImageData"} & set(task))
 
@@ -283,16 +231,11 @@ class TestTeamShares:
         body.update(fields)
         return client.post(f"/api/teams/{team_id}/share-task", json=body)
 
-    def test_client_points_are_clamped(self, db, client, team):
+    def test_team_shares_carry_no_points(self, db, client, team):
         team_id, member = team
         assert self.share(client, team_id, points=1_000_000).status_code == 200
-        assert db.team_task_shares.find_one({"recipientId": member})["taskPoints"] == 10
-
-    def test_owned_source_task_points_win(self, db, client, team):
-        team_id, member = team
-        task_id = create_task(client, points=2)["taskId"]
-        self.share(client, team_id, taskId=task_id, points=9)
-        assert db.team_task_shares.find_one({"recipientId": member})["taskPoints"] == 2
+        doc = db.team_task_shares.find_one({"recipientId": member})
+        assert "taskPoints" not in doc and "points" not in doc
 
     @pytest.mark.parametrize("fields", [{"title": "fuck this"}, {"details": "fuck this"}])
     def test_profanity_is_rejected(self, db, client, team, fields):
@@ -300,7 +243,7 @@ class TestTeamShares:
         assert self.share(client, team_id, **fields).status_code == 422
         assert db.team_task_shares.count_documents({}) == 0
 
-    def test_accept_clamps_points_of_old_share_documents(self, db, client, team, user_id):
+    def test_accepting_an_old_team_share_gives_a_task_without_points(self, db, client, team, user_id):
         team_id, member = team
         db.team_task_shares.insert_one({
             "id": "old-team-share", "groupShareId": "g", "teamId": team_id, "teamName": "Volunteers",
@@ -315,17 +258,17 @@ class TestTeamShares:
         response = client.patch("/api/teams/tasks/old-team-share/accept")
         assert response.status_code == 200, response.text
         task = stored_task(db, response.json()["taskId"])
-        assert task["points"] == 10 and "estimatedImpact" not in task
+        assert "points" not in task and "estimatedImpact" not in task
 
 
 # ======================== SHARE LINKS (/share) ========================
 
 class TestShareLinks:
-    def test_points_clamped_and_profanity_rejected(self, db, client):
+    def test_points_ignored_and_profanity_rejected(self, db, client):
         ok = client.post("/api/share", json={"title": "Cycle", "details": "", "category": "travel_culture",
                                              "points": 1000})
         assert ok.status_code == 200, ok.text
-        assert db.shared_tasks.find_one({"shareId": ok.json()["shareId"]})["points"] == 10
+        assert "points" not in db.shared_tasks.find_one({"shareId": ok.json()["shareId"]})
 
         bad = client.post("/api/share", json={"title": "fuck this", "category": "travel_culture"})
         assert bad.status_code == 422

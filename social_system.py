@@ -41,7 +41,7 @@ def get_user_manual_tasks(db, user_id: str, viewer_id: Optional[str] = None, lim
         },
         {
             "_id": 1, "id": 1, "title": 1, "details": 1, "category": 1,
-            "points": 1, "completedAt": 1,
+            "completedAt": 1,
             "createdAt": 1, "userId": 1, "likeCount": 1, "addCount": 1,
         }
     ).sort("createdAt", -1).limit(limit)
@@ -53,7 +53,6 @@ def get_user_manual_tasks(db, user_id: str, viewer_id: Optional[str] = None, lim
             "title": doc.get("title", ""),
             "details": doc.get("details"),
             "category": doc.get("category", ""),
-            "points": doc.get("points", 0),
             "completedAt": doc.get("completedAt"),
             "createdAt": doc.get("createdAt"),
             "creatorId": doc.get("userId"),
@@ -128,7 +127,7 @@ def get_created_tasks(
         query,
         {
             "_id": 1, "id": 1, "title": 1, "details": 1, "category": 1,
-            "points": 1, "completedAt": 1,
+            "completedAt": 1,
             "createdAt": 1, "userId": 1, "likeCount": 1, "addCount": 1,
         }
     ).sort([("createdAt", -1), ("id", -1)]).limit(limit + 1)  # +1 to detect hasMore
@@ -147,7 +146,6 @@ def get_created_tasks(
             "title": doc.get("title", ""),
             "details": doc.get("details"),
             "category": doc.get("category", ""),
-            "points": doc.get("points", 0),
             "completedAt": doc.get("completedAt"),
             "createdAt": created_at,
             "creatorId": doc.get("userId"),
@@ -550,7 +548,6 @@ def get_task_leaderboard(
                 "title": 1,
                 "details": 1,
                 "category": {"$ifNull": ["$category", ""]},
-                "points": {"$ifNull": ["$points", 0]},
                 "likeCount": {"$ifNull": ["$likeCount", 0]},
                 "addCount": {"$ifNull": ["$addCount", 0]},
                 "createdAt": 1,
@@ -1200,7 +1197,6 @@ def get_tasks_for_export(db, user_id: str, year: int, month: int) -> List[Dict]:
                 "details": task.get("details", ""),
                 "category": task.get("category", ""),
                 "date": task.get("date", ""),
-                "points": task.get("points", 0),
                 "evidenceImagePath": task.get("evidenceImagePath"),
                 "completedAt": task.get("completedAt").isoformat() if task.get("completedAt") else None
             })

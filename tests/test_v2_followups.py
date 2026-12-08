@@ -261,7 +261,7 @@ class TestShareRateLimit:
         assert response.status_code == 200, response.text
 
 
-# ======================== 5. OLD SHARE LINKS: POINTS CLAMPED ON READ ========================
+# ======================== 5. OLD SHARE LINKS: NO POINTS (v2) ========================
 
 class TestOldShareLinks:
     @pytest.fixture
@@ -273,24 +273,21 @@ class TestOldShareLinks:
             return share_id
         return insert
 
-    @pytest.mark.parametrize("stored, shown", [(1000, 10), (80, 10), (0, 1), (-5, 1), (7, 7), (None, 3)])
-    def test_json_endpoint_clamps(self, client, old_link, stored, shown):
+    @pytest.mark.parametrize("stored", [1000, 7, None])
+    def test_json_endpoint_drops_points(self, client, old_link, stored):
         share_id = old_link(stored)
-        body = client.get(f"/api/share/{share_id}").json()
-        assert body["points"] == shown
+        assert "points" not in client.get(f"/api/share/{share_id}").json()
 
     def test_json_endpoint_drops_old_co2_text(self, client, old_link):
         share_id = old_link(1000, estimatedImpact="Saves ~100kg CO₂")
         assert "estimatedImpact" not in client.get(f"/api/share/{share_id}").json()
 
-    @pytest.mark.parametrize("stored, shown", [(1000, 10), (0, 1), (6, 6)])
-    def test_page_clamps(self, anonymous, old_link, stored, shown):
+    @pytest.mark.parametrize("stored", [1000, 6])
+    def test_page_shows_no_points(self, anonymous, old_link, stored):
         share_id = old_link(stored)
         html = anonymous.get(f"/share/{share_id}").text
-        assert f"+{shown} Points" in html
-        assert f'content="Earn {shown} points with GreenHabit!"' in html
-        if stored != shown:
-            assert f"+{stored} Points" not in html
+        assert "Points" not in html and f">{stored}<" not in html
+        assert 'content="Join me on GreenHabit!"' in html
 
     @pytest.mark.parametrize("share_id", ["NOPE00", "%3Cscript%3Ealert(1)%3C%5Cscript%3E"])
     def test_page_for_unknown_link_is_a_404_page(self, anonymous, share_id):

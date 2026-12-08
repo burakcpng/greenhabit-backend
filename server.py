@@ -13,7 +13,6 @@ from bson import ObjectId
 from db import get_db, sanitize_doc, sanitize_docs
 
 # Import external data files
-from points import clamp_points, resolve_share_points
 
 from utils.text_safety import ProfanityFilter # ✅ Apple Guideline 1.2 Compliance
 from auth_system import AuthSystem, get_current_user, is_moderator # ✅ NEW Secure Auth
@@ -98,8 +97,6 @@ class CreateTaskPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     details: str = Field(..., max_length=1000)
     category: str
-    # v2 step 1: interim points, clamped server-side to 1-10 (default 3)
-    points: Optional[int] = None
     date: Optional[str] = None
     evidenceImagePath: Optional[str] = None  # ✅ FIX: Photo proof persistence
     # No `creatorType` here: tasks created through this endpoint are always "user".
@@ -114,7 +111,7 @@ class UpdateTaskPayload(BaseModel):
     isCompleted: Optional[bool] = None
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     details: Optional[str] = Field(None, max_length=1000)
-    # Category and points are immutable after creation
+    # Category is immutable after creation (tasks carry no points in v2)
     evidenceImagePath: Optional[str] = None  # ✅ FIX: Photo proof persistence
     completionLocalDate: Optional[str] = None  # ✅ Streak v2: "YYYY-MM-DD" in user's local TZ
     timezoneIdentifier: Optional[str] = None   # ✅ Streak v2: IANA TZ (e.g. "Europe/Istanbul")
@@ -143,7 +140,6 @@ class CreateHabitPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     details: str = Field("", max_length=1000)
     category: str
-    points: Optional[int] = None               # v2 step 1: clamped to 1-10, default 3
     time: Optional[str] = None                 # "HH:mm" or null = all-day
     recurrence: HabitRecurrencePayload
     reminderOffsets: List[int] = Field(default_factory=list)  # minutes before `time`, max 2
@@ -155,7 +151,6 @@ class UpdateHabitPayload(BaseModel):
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     details: Optional[str] = Field(None, max_length=1000)
     category: Optional[str] = None
-    points: Optional[int] = None               # v2 step 1: clamped to 1-10
     time: Optional[str] = None                 # explicit null = make all-day
     recurrence: Optional[HabitRecurrencePayload] = None
     reminderOffsets: Optional[List[int]] = None
@@ -725,7 +720,6 @@ def create_task(
             "details": payload.details,
             "category": payload.category,
             "date": task_date,
-            "points": clamp_points(payload.points),  # v2 step 1: 1-10, default 3
             "evidenceImagePath": payload.evidenceImagePath,  # ✅ FIX: Save photo proof path
             "creatorType": "user",  # never taken from the client
             "sharedBy": None,  # v2 step 1: never taken from the client
@@ -974,10 +968,6 @@ def update_task(
                     {"_id": task["_id"], "userId": user_id},
                     update_ops
                 )
-            # ✅ ULTRATHINK FIX: Atomic score re-calculation when a task is un-completed
-            if is_toggling_completion and update_data.get("isCompleted") is False:
-                from rewards_system import sync_user_points
-                sync_user_points(db, user_id)
         
         # Build response
         response = {
@@ -989,10 +979,10 @@ def update_task(
             response["detached"] = True
             response["originHabitId"] = detach_habit_id
 
-        # If completing task, calculate rewards and check achievements
+        # If completing task: streak day and achievements (v2: tasks and habits give no points)
         if is_completing_task and result.modified_count > 0:
             from streak_system import record_completion, InvalidCompletionError, safe_streak_fallback
-            from rewards_system import calculate_rewards, check_new_achievements
+            from rewards_system import check_new_achievements
             
             # ✅ Streak v3: Record completion with timezone safety
             local_date = payload.completionLocalDate or task.get("date", date.today().isoformat())
@@ -1005,24 +995,9 @@ def update_task(
                 # ✅ v3 FIX: Return STORED streak, never hardcode 0
                 streak_info = safe_streak_fallback(db, user_id)
             
-            # Calculate rewards with the streak value
-            rewards = calculate_rewards(db, user_id, task, streak_info.get("currentStreak", 0))
-            
-            # ✅ ULTRATHINK FIX: Persist calculated bonuses to the task permanently
-            db.tasks.update_one(
-                {"_id": result.upserted_id} if result.upserted_id else (
-                    {"id": task_id, "userId": user_id} if "id" in task else {"_id": getattr(task, "_id", task.get("_id")), "userId": user_id}
-                ),
-                {"$set": {
-                    "earnedPoints": rewards.get("earnedPoints", task.get("points", 10)),
-                    "bonuses": rewards.get("bonuses", {})
-                }}
-            )
-            
-            # Check for new achievements
-            new_achievements = check_new_achievements(db, user_id, streak_info.get("currentStreak", 0))
-            
-            response["rewards"] = rewards
+            # Check for new achievements (streak-based ones can unlock from tasks too)
+            new_achievements = check_new_achievements(db, user_id, streak_info.get("currentStreak", 0), tz_id)
+
             response["newAchievements"] = new_achievements
             response["streakInfo"] = streak_info
             response["celebration"] = True  # Frontend trigger
@@ -1096,10 +1071,6 @@ def bulk_delete_tasks_endpoint(
 
         result = bulk_delete_tasks(db, user_id, payload.taskIds)
         
-        # ✅ ULTRATHINK FIX: Atomic score re-calculation when tasks are bulk deleted
-        from rewards_system import sync_user_points
-        sync_user_points(db, user_id)
-        
         # ✅ ULTRATHINK: Never return 404 for bulk operations
         # Always return 200 with success/failure info in response body
         return result
@@ -1135,10 +1106,6 @@ def delete_task(
         if result.deleted_count == 0:
             raise HTTPException(status_code=404, detail="Task not found")
             
-        # ✅ ULTRATHINK FIX: Atomic score re-calculation when task is individually deleted
-        from rewards_system import sync_user_points
-        sync_user_points(db, user_id)
-        
         return {
             "success": True,
             "message": "Task deleted successfully"
@@ -1302,119 +1269,7 @@ def skip_habit_occurrence_endpoint(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to skip occurrence: {str(e)}")
 
-# ======================== STATS ROUTES ========================
-
-@api.get("/stats/weekly")
-def weekly_stats(tz_id: str = Query("UTC"), user_id: str = Depends(get_current_user)):
-    try:
-        db = get_db()
-        # user_id provided by Depends
-        
-        from streak_system import user_today
-        try:
-            today = user_today(tz_id)
-        except:
-            today = date.today()
-            
-        # Rolling last-7-days window (today-6 … today).
-        # Each entry carries its date + weekday label so both the
-        # home-screen chart (uses "day" label) and the widget
-        # (uses "date" field) render correctly.
-        window_start = today - timedelta(days=6)
-        
-        daily_stats = []
-        total_completed = 0
-        total_points = 0
-        
-        day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        
-        for i in range(7):
-            day = window_start + timedelta(days=i)
-            day_str = day.isoformat()
-            
-            tasks = list(db.tasks.find({
-                "userId": user_id,
-                "date": day_str,
-                "isCompleted": True
-            }))
-            
-            completed = len(tasks)
-            points = sum(t.get("earnedPoints", t.get("points", 0)) for t in tasks)
-            
-            daily_stats.append({
-                "day": day_names[day.weekday()],
-                "date": day_str,
-                "completed": completed,
-                "points": points
-            })
-            
-            total_completed += completed
-            total_points += points
-        
-        return {
-            "days": daily_stats,
-            "totalCompleted": total_completed,
-            "totalPoints": total_points
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch stats: {str(e)}")
-
-@api.get("/stats/monthly")
-def monthly_stats(tz_id: str = Query("UTC"), user_id: str = Depends(get_current_user)):
-    try:
-        db = get_db()
-        # user_id provided by Depends
-        
-        from streak_system import user_today
-        try:
-            today = user_today(tz_id)
-        except:
-            today = date.today()
-            
-        month_start = today.replace(day=1)
-        
-        weeks_data = []
-        total_completed = 0
-        total_points = 0
-        
-        current_date = month_start
-        week_num = 1
-        
-        while current_date.month == today.month and current_date <= today and week_num <= 5:
-            week_end = min(current_date + timedelta(days=6), today)
-            
-            tasks = list(db.tasks.find({
-                "userId": user_id,
-                "date": {"$gte": current_date.isoformat(), "$lte": week_end.isoformat()},
-                "isCompleted": True
-            }))
-            
-            completed = len(tasks)
-            points = sum(t.get("earnedPoints", t.get("points", 0)) for t in tasks)
-            
-            weeks_data.append({
-                "week": week_num,
-                "completed": completed,
-                "points": points
-            })
-            
-            total_completed += completed
-            total_points += points
-            
-            current_date = week_end + timedelta(days=1)
-            week_num += 1
-        
-        return {
-            "weeks": weeks_data,
-            "totalCompleted": total_completed,
-            "totalPoints": total_points
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch stats: {str(e)}")
+# v2: /stats/weekly and /stats/monthly were removed; profiles show challenge points instead.
 
 # ======================== PREFERENCES ROUTES ========================
 
@@ -1822,8 +1677,6 @@ class ShareTaskPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     details: str = Field("", max_length=1000)
     category: str
-    points: Optional[int] = None   # used only without an owned taskId; clamped to 1-10
-    taskId: Optional[str] = None   # source task: its stored points are used
 
 
 def _validate_share_content(title: Optional[str], details: Optional[str], category: Optional[str]):
@@ -1861,7 +1714,6 @@ def share_task(payload: ShareTaskPayload, user_id: str = Depends(get_current_use
             "title": payload.title,
             "details": payload.details,
             "category": payload.category,
-            "points": resolve_share_points(db, user_id, payload.taskId, payload.points),
             "createdAt": datetime.utcnow()
         }
 
@@ -1887,9 +1739,8 @@ def get_shared_task(share_id: str):
         if not task:
             raise HTTPException(status_code=404, detail="Shared task not found")
 
-        # Old share links may hold pre-v2 values (points up to 1000, CO₂ text):
-        # clamp on read and drop the removed field.
-        task["points"] = clamp_points(task.get("points"))
+        # v2: shares carry no points; old links may still hold points/CO₂ text.
+        task.pop("points", None)
         task.pop("estimatedImpact", None)
         return sanitize_doc(task)
     except HTTPException:
@@ -2463,8 +2314,6 @@ class TaskSharePayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)   # same limits as POST /tasks
     details: str = Field("", max_length=1000)
     category: str = "other"
-    points: Optional[int] = None   # used only without an owned taskId; clamped to 1-10
-    taskId: Optional[str] = None   # source task: its stored points are used
 
 @api.post("/shares")
 async def create_share(
@@ -2488,8 +2337,6 @@ async def create_share(
             "title": payload.title,
             "details": payload.details,
             "category": payload.category,
-            # Never the raw client value: the source task's points or a clamped value
-            "points": resolve_share_points(db, user_id, payload.taskId, payload.points),
         }
 
         result = await create_task_share(db, user_id, payload.recipientId, task_data)
@@ -2611,8 +2458,6 @@ class ShareTaskToTeamPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)   # same limits as POST /tasks
     details: str = Field("", max_length=1000)
     category: str = "other"
-    points: Optional[int] = None   # used only without an owned taskId; clamped to 1-10
-    taskId: Optional[str] = None   # source task: its stored points are used
 
 # --- Team CRUD ---
 
@@ -2904,8 +2749,6 @@ async def share_task_to_team_endpoint(
             "title": payload.title,
             "details": payload.details,
             "category": payload.category,
-            # Never the raw client value: the source task's points or a clamped value
-            "points": resolve_share_points(db, user_id, payload.taskId, payload.points),
         }
         
         result = await share_task_to_team(db, team_id, user_id, task_data)
@@ -3708,13 +3551,10 @@ def share_landing_page(share_id: str):
         from urllib.parse import quote as _url_quote
 
         raw_title = task.get('title', 'Task')
-        # Old share links may hold pre-v2 points (up to 1000): clamp on read.
-        raw_points = clamp_points(task.get('points'))
         raw_details = task.get('details', 'Join me on GreenHabit!')
         safe_share_id = _url_quote(str(share_id), safe="")
 
         title = _esc(str(raw_title), quote=True)
-        points = _esc(str(raw_points), quote=True)
         details = _esc(str(raw_details), quote=True)
         ios_url = _esc(f"greenhabit://share?id={safe_share_id}", quote=True)  # Fallback custom scheme
         universal_url = _esc(f"https://greenhabit-backend.onrender.com/share/{safe_share_id}", quote=True)
@@ -3731,7 +3571,7 @@ def share_landing_page(share_id: str):
             
             <title>{title} • GreenHabit</title>
             <meta property="og:title" content="{title}">
-            <meta property="og:description" content="Earn {points} points with GreenHabit!">
+            <meta property="og:description" content="Join me on GreenHabit!">
             {smart_banner_tag}
             
             <style>
@@ -3848,7 +3688,6 @@ def share_landing_page(share_id: str):
                 <div class="logo">🌿</div>
                 
                 <h1>{title}</h1>
-                <div class="badge">+{points} Points</div>
                 
                 <p>{details}</p>
                 

@@ -229,7 +229,7 @@ class TestHttp503:
         mongo.down = True
         assert_db_503(client.get("/api/tasks", params={"date": "2030-01-01"}))
 
-    @pytest.mark.parametrize("path", ["/api/stats/weekly", "/api/achievements"])
+    @pytest.mark.parametrize("path", ["/api/streak", "/api/achievements"])
     def test_more_endpoints_that_reraise(self, client, mongo, path):
         mongo.down = True
         assert_db_503(client.get(path))

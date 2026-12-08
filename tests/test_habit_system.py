@@ -55,7 +55,6 @@ def habit_body(**overrides) -> dict:
         "title": "Bike to work",
         "details": "Leave the car at home",
         "category": "travel_culture",
-        "points": 7,
         "time": "08:00",
         "recurrence": {"type": "daily"},
         "reminderOffsets": [0, 15],
@@ -290,14 +289,14 @@ class TestMaterialization:
         assert first[0]["habitId"] == habit["id"]
 
     def test_instance_copies_habit_fields(self, client):
-        habit = create_habit(client, points=5, time="07:30")
+        habit = create_habit(client, time="07:30")
         task = get_tasks(client, d(0))[0]
         assert task["title"] == "Bike to work"
         assert task["details"] == "Leave the car at home"
         assert task["category"] == "travel_culture"
         assert task["time"] == "07:30"
         assert task["date"] == d(0)
-        assert task["points"] == 5
+        assert "points" not in task                    # v2: tasks and habits carry no points
         assert "co2Kg" not in task and "estimatedImpact" not in task
         assert task["isCompleted"] is False
         assert task["creatorType"] == "user"
@@ -305,15 +304,15 @@ class TestMaterialization:
         assert "isVirtual" not in task
         assert not task["id"].startswith("habit_")
 
-    def test_instance_points_equal_one_off_task_points(self, db, client, user_id):
-        create_habit(client, points=6)
+    def test_instances_and_one_off_tasks_carry_no_points(self, db, client, user_id):
+        create_habit(client)
         instance = get_tasks(client, d(0))[0]
         response = client.post("/api/tasks", json={
             "title": "One-off", "details": "", "category": "travel_culture",
-            "points": 6, "date": d(0),
+            "points": 6, "date": d(0),          # an old client may still send points: ignored
         })
         one_off = db.tasks.find_one({"id": response.json()["taskId"]})
-        assert instance["points"] == one_off["points"]
+        assert "points" not in instance and "points" not in one_off
 
     def test_only_due_habits_materialize(self, db, client, user_id):
         weekday_today = today().isoweekday()
@@ -396,7 +395,7 @@ class TestVirtualOccurrences:
         assert task["date"] == d(3)
         assert task["isCompleted"] is False
         assert task["time"] == "08:00"
-        assert task["points"] == 7
+        assert "points" not in task
         assert "estimatedImpact" not in task
         assert task["createdAt"].endswith("Z")
         assert db.tasks.count_documents({"userId": user_id}) == 0
@@ -459,7 +458,7 @@ class TestVirtualOccurrences:
         assert moved["date"] == d(5) and moved["time"] == "18:15"
         assert moved["originHabitId"] == habit["id"]
         assert "habitId" not in moved
-        assert moved["title"] == "Bike to work" and moved["points"] == 7
+        assert moved["title"] == "Bike to work" and "points" not in moved
         assert moved["category"] == "travel_culture" and moved["isCompleted"] is False
 
         assert d(2) in db.habits.find_one({"id": habit["id"]})["skippedDates"]
@@ -603,7 +602,7 @@ class TestLegacyClients:
         assert [t["id"] for t in legacy_view] == [t["id"] for t in materialized]
 
     def test_old_ios_create_payload_is_accepted(self, db, client):
-        """What GHDataModels.CreateTaskPayload encodes; `points` (1-10) is used, extra keys are ignored."""
+        """What GHDataModels.CreateTaskPayload encodes; `points` and other extra keys are ignored (v2)."""
         response = client.post("/api/tasks", json={
             "title": "Old client task", "details": "From v1.3", "category": "physical",
             "date": d(0), "points": 10,
@@ -611,7 +610,7 @@ class TestLegacyClients:
         assert response.status_code == 201
         assert set(response.json()) == {"success", "taskId", "message"}
         stored = db.tasks.find_one({"id": response.json()["taskId"]})
-        assert stored["points"] == 10 and stored["date"] == d(0)
+        assert "points" not in stored and stored["date"] == d(0)
         assert "time" not in stored and "habitId" not in stored    # document shape unchanged
 
     def test_old_ios_completion_payload_on_one_off_task(self, db, client):
@@ -625,7 +624,7 @@ class TestLegacyClients:
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["success"] is True and body["celebration"] is True
-        assert "rewards" in body and "streakInfo" in body
+        assert "rewards" not in body and "streakInfo" in body          # v2: no task points or bonuses
         assert "detached" not in body
         assert db.tasks.find_one({"id": task_id})["isCompleted"] is True
 
@@ -639,7 +638,7 @@ class TestLegacyClients:
         stored = db.tasks.find_one({"id": task["id"]})
         assert stored["isCompleted"] is True
         assert stored["habitId"] == habit["id"]                      # completing never detaches
-        assert stored["earnedPoints"] >= stored["points"]
+        assert "earnedPoints" not in stored and "points" not in stored
         assert db.habits.find_one({"id": habit["id"]})["skippedDates"] == []
 
     def test_patch_echoing_the_current_date_is_a_no_op(self, db, client):
@@ -751,7 +750,7 @@ class TestReschedule:
         assert stored["originHabitId"] == habit["id"]
         assert stored["date"] == d(2)
         assert stored["title"] == "Bike to work" and stored["category"] == "travel_culture"
-        assert stored["points"] == 7 and stored["time"] == "08:00"
+        assert "points" not in stored and stored["time"] == "08:00"
         assert db.habits.find_one({"id": habit["id"]})["skippedDates"] == [d(0)]
 
     def test_no_ghost_after_moving_a_habit_instance(self, db, client, user_id):
@@ -1056,7 +1055,7 @@ class TestCreateHabit:
         assert body["success"] is True and body["habitId"] == body["habit"]["id"]
         habit = body["habit"]
         assert habit["userId"] == user_id
-        assert habit["points"] == 7 and "estimatedImpact" not in habit and "co2Kg" not in habit
+        assert "points" not in habit and "estimatedImpact" not in habit and "co2Kg" not in habit
         assert habit["startDate"] == d(0) and habit["endDate"] is None
         assert habit["reminderOffsets"] == [0, 15]
         assert habit["recurrence"] == {"type": "daily"}
@@ -1094,7 +1093,6 @@ class TestCreateHabit:
         {"recurrence": {"type": "everyNDays", "interval": 0}},
         {"recurrence": {"type": "yearly"}},
         {"category": "Gardening"},
-        {"points": "lots"},                                           # not an integer
         {"title": ""},
         {"title": "x" * 201},
         {"startDate": "tomorrow"},
@@ -1190,9 +1188,9 @@ class TestEditHabit:
 
     def test_future_occurrences_follow_the_new_definition(self, client):
         habit = create_habit(client)
-        client.patch(f"/api/habits/{habit['id']}?tz=UTC", json={"points": 9, "category": "physical"})
+        client.patch(f"/api/habits/{habit['id']}?tz=UTC", json={"category": "physical"})
         future = get_tasks(client, d(3))[0]
-        assert future["points"] == 9 and future["category"] == "physical"
+        assert "points" not in future and future["category"] == "physical"
 
     def test_recurrence_change_resets_start_date_to_today(self, db, client):
         habit = create_habit(client, startDate=d(-1))
@@ -1259,7 +1257,6 @@ class TestEditHabit:
         assert client.patch(base, json={}).status_code == 400
         assert client.patch(base, json={"category": "Gardening"}).status_code == 422
         assert client.patch(base, json={"time": "noon"}).status_code == 422
-        assert client.patch(base, json={"points": "lots"}).status_code == 422
         assert client.patch(base, json={"recurrence": {"type": "weekdays", "weekdays": []}}).status_code == 422
         assert client.patch(base, json={"reminderOffsets": [0, 5, 10]}).status_code == 422
 

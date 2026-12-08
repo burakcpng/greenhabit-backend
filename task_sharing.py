@@ -5,10 +5,9 @@ from datetime import datetime
 from typing import Dict, List, Optional
 from bson import ObjectId
 
-from points import clamp_points
 
 # Keys older share documents may still carry; never returned to clients (v2 step 1).
-_LEGACY_SHARE_KEYS = ("taskPhotoData", "taskEstimatedImpact")
+_LEGACY_SHARE_KEYS = ("taskPhotoData", "taskEstimatedImpact", "taskPoints")
 
 
 async def create_task_share(
@@ -44,7 +43,6 @@ async def create_task_share(
         "taskTitle": task_data.get("title", ""),
         "taskDetails": task_data.get("details", ""),
         "taskCategory": task_data.get("category", "other"),
-        "taskPoints": clamp_points(task_data.get("points")),
         "status": "pending",
         "createdAt": datetime.utcnow(),
         "updatedAt": datetime.utcnow()
@@ -175,7 +173,6 @@ def accept_share(db, share_id: str, user_id: str, local_date: str = None) -> Dic
         "details": share["taskDetails"],
         "category": share["taskCategory"],
         "date": task_date,
-        "points": clamp_points(share.get("taskPoints")),  # clamped again: covers old share docs
         "isCompleted": False,
         "creatorType": "user",
         "sharedBy": share["senderId"],

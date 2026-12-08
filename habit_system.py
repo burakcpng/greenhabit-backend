@@ -27,7 +27,6 @@ from typing import Dict, List, Optional, Tuple
 import pytz
 from pymongo.errors import DuplicateKeyError
 
-from points import clamp_points
 from streak_system import user_today
 
 
@@ -253,7 +252,6 @@ def _task_fields_from_habit(habit: Dict) -> Dict:
         "title": habit.get("title", ""),
         "details": habit.get("details", ""),
         "category": habit.get("category", ""),
-        "points": clamp_points(habit.get("points")),
         "time": habit.get("time"),
         "reminderOffsets": inherited_reminder_offsets(habit, habit.get("time")),
         "evidenceImagePath": None,
@@ -452,7 +450,7 @@ def list_habits(db, user_id: str) -> List[Dict]:
 def create_habit(db, user_id: str, data: Dict, tz_id: Optional[str]) -> Dict:
     """
     Create a habit. `data` holds already length/profanity/category-checked
-    title, details, category, plus raw points/time/recurrence/reminderOffsets/
+    title, details, category, plus raw time/recurrence/reminderOffsets/
     startDate/endDate.
     """
     active_count = db.habits.count_documents({"userId": user_id, "active": True})
@@ -487,7 +485,6 @@ def create_habit(db, user_id: str, data: Dict, tz_id: Optional[str]) -> Dict:
         "title": data["title"],
         "details": data.get("details") or "",
         "category": data["category"],
-        "points": clamp_points(data.get("points")),
         "time": time_value,
         "recurrence": recurrence,
         "reminderOffsets": offsets,
@@ -532,8 +529,6 @@ def update_habit(db, user_id: str, habit_id: str, changes: Dict, tz_id: Optional
         if changes.get(field) is not None:
             update[field] = changes[field]
 
-    if changes.get("points") is not None:
-        update["points"] = clamp_points(changes["points"])
 
     time_value = habit.get("time")
     if "time" in changes:

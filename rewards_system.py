@@ -211,94 +211,10 @@ def calculate_streak(db, user_id: str) -> Dict:
         "lastCompletedDate": completed_dates[0] if completed_dates else None
     }
 
-# ======================== REWARDS CALCULATION ========================
+# v2: calculate_rewards (streak/category/early-bird bonuses) and
+# sync_user_points were removed. Points come only from completing challenges
+# and live in the points ledger (points_ledger.py).
 
-def calculate_rewards(db, user_id: str, task: dict, current_streak: int = 0, tz_id: str = "UTC") -> Dict:
-    """
-    Calculate rewards for completing a task
-    Returns points breakdown and bonuses
-    
-    Args:
-        current_streak: Pre-calculated streak from streak_system (avoids redundant DB query)
-    """
-    try:
-        base_points = int(task.get("points", 10))
-    except (ValueError, TypeError):
-        base_points = 10
-    
-    # Streak bonus: 2 points per day, max 50
-    streak_bonus = min(current_streak * 2, 50) if current_streak > 0 else 0
-    
-    # Category bonus: First task of this category today
-    # Bug 2 fix: use task["date"] (user's local date sent by iOS) instead of
-    # date.today() (UTC server date) — these differ for non-UTC timezones after midnight.
-    task_local_date = task.get("date", date.today().isoformat())
-    category_tasks_today = db.tasks.count_documents({
-        "userId": user_id,
-        "date": task_local_date,
-        "category": task["category"],
-        "isCompleted": True
-    })
-    
-    category_bonus = 5 if category_tasks_today == 1 else 0
-    
-    # Time bonus: Early bird (before 9 AM)
-    import zoneinfo
-    try:
-        current_hour = datetime.utcnow().replace(tzinfo=zoneinfo.ZoneInfo("UTC")).astimezone(zoneinfo.ZoneInfo(tz_id)).hour
-    except Exception:
-        current_hour = datetime.utcnow().hour
-    time_bonus = 5 if current_hour < 9 else 0
-    
-    total_points = base_points + streak_bonus + category_bonus + time_bonus
-    
-    return {
-        "basePoints": base_points,
-        "streakBonus": streak_bonus,
-        "categoryBonus": category_bonus,
-        "timeBonus": time_bonus,
-        "bonuses": {
-            "streak": streak_bonus,
-            "category": category_bonus,
-            "time": time_bonus
-        },
-        "earnedPoints": total_points,
-        "totalPoints": total_points,
-        "multiplier": round(total_points / base_points, 2) if base_points > 0 else 1.0
-    }
-
-# ======================== POINTS CACHE SYNC =========================
-
-def sync_user_points(db, user_id: str):
-    """
-    Atomically force sync user's total points based on their actual earnedPoints.
-    Prevents cache desync exploits when tasks are deleted or un-completed.
-    """
-    pipeline = [
-        {"$match": {"userId": user_id, "isCompleted": True}},
-        {"$group": {"_id": None, "totalTaskPoints": {"$sum": {"$ifNull": ["$earnedPoints", "$points"]}}}}
-    ]
-    result = list(db.tasks.aggregate(pipeline))
-    total_task_points = result[0]["totalTaskPoints"] if result else 0
-    
-    # Needs to also sum achievement points
-    profile = db.user_profiles.find_one({"userId": user_id})
-    achievement_points = 0
-    if profile:
-        from rewards_system import ACHIEVEMENTS
-        unlocked = profile.get("unlockedAchievements", [])
-        for ach_id in unlocked:
-            ach = ACHIEVEMENTS.get(ach_id)
-            if ach:
-                achievement_points += ach.get("points", 0)
-                
-    total_points = total_task_points + achievement_points
-    
-    db.user_profiles.update_one(
-        {"userId": user_id},
-        {"$set": {"totalPoints": total_points, "updatedAt": datetime.utcnow()}}
-    )
-    return total_points
 
 # ======================== ACHIEVEMENT CHECK ========================
 
