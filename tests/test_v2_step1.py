@@ -22,7 +22,6 @@ from fastapi.testclient import TestClient
 import habit_system
 import notification_system
 import server
-import task_templates
 import telegram_notifications
 from auth_system import get_current_user
 from points import DEFAULT_POINTS, MAX_POINTS, MIN_POINTS, clamp_points
@@ -149,19 +148,6 @@ class TestTaskAndHabitPoints:
         tasks = client.get("/api/tasks", params={"date": today, "tz": "UTC"}).json()
         assert sorted(t["points"] for t in tasks) == [1, 3]
         assert_no_co2_keys(tasks)
-
-    def test_ai_suggestions_have_points_in_range_and_no_co2(self, client):
-        for _ in range(10):
-            tasks = client.post("/api/ai/generate-tasks").json()["tasks"]
-            assert tasks
-            assert all(MIN_POINTS <= t["points"] <= MAX_POINTS for t in tasks)
-            assert_no_co2_keys(tasks)
-
-    def test_templates_carry_no_co2(self):
-        templates = [t for pool in task_templates.TASK_POOL.values() for t in pool]
-        assert len(templates) == 84
-        assert all(set(t) == {"title", "details", "points"} for t in templates)
-        assert not hasattr(task_templates, "parse_co2_impact")
 
 
 # ======================== CO₂ AND LEARN ARE GONE ========================

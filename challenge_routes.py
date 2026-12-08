@@ -59,6 +59,21 @@ def get_challenges(
     return _jsonable({"challenges": challenges, "count": len(challenges)})
 
 
+@router.get("/challenges/suggestions")
+def get_challenge_suggestions(
+    category: Optional[str] = Query(None),
+    limit: int = Query(cs.SUGGESTION_DEFAULT),
+    user_id: str = Depends(get_current_user),
+):
+    """Random catalog/team challenges I haven't added; replaces /ai/generate-tasks."""
+    check_rate_limit(user_id, "challenge_suggest")
+    try:
+        challenges = cs.suggest_challenges(_db(), user_id, category=category, limit=limit)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"challenges": challenges, "count": len(challenges)})
+
+
 class CreateChallengePayload(BaseModel):
     title: str = Field(..., max_length=cs.TITLE_MAX)
     description: str = Field(..., max_length=cs.DESCRIPTION_MAX)

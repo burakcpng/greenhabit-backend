@@ -131,37 +131,6 @@ class TestUserProfilePage:
         assert json.loads(encoded)["deepLink"] == "</script><script>alert(5)</script>&"
 
 
-# ======================== 2. /ai/generate-tasks AUTH + RATE LIMIT ========================
-
-class TestAiSuggestions:
-    def test_requires_authentication(self, anonymous):
-        assert anonymous.post("/api/ai/generate-tasks").status_code == 401
-
-    def test_rejects_an_invalid_token(self, anonymous):
-        response = anonymous.post("/api/ai/generate-tasks", headers={"Authorization": "Bearer not-a-token"})
-        assert response.status_code == 401
-
-    def test_rejects_legacy_user_id_header(self, anonymous):
-        response = anonymous.post("/api/ai/generate-tasks", headers={"X-User-Id": "someone"})
-        assert response.status_code == 401
-
-    def test_authenticated_user_gets_suggestions(self, client):
-        response = client.post("/api/ai/generate-tasks")
-        assert response.status_code == 200 and response.json()["count"] >= 3
-
-    def test_rate_limited_per_user(self, client, db, monkeypatch):
-        from rate_limiter import RATE_LIMITS
-        limit = RATE_LIMITS["ai_generate"]
-        assert limit == {"requests": 30, "window_seconds": 3600}
-        for _ in range(limit["requests"]):
-            assert client.post("/api/ai/generate-tasks").status_code == 200
-        assert client.post("/api/ai/generate-tasks").status_code == 429
-
-        # The budget is per user: someone else is unaffected.
-        server.app.dependency_overrides[get_current_user] = lambda: f"other-{uuid.uuid4()}"
-        assert client.post("/api/ai/generate-tasks").status_code == 200
-
-
 # ======================== 3. creatorType IS SERVER-OWNED ========================
 
 class TestCreatorType:

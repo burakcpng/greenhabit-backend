@@ -13,7 +13,6 @@ from bson import ObjectId
 from db import get_db, sanitize_doc, sanitize_docs
 
 # Import external data files
-from task_templates import TASK_POOL
 from points import clamp_points, resolve_share_points
 
 from utils.text_safety import ProfanityFilter # ✅ Apple Guideline 1.2 Compliance
@@ -1483,47 +1482,7 @@ async def update_preferences(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to update preferences: {str(e)}")
 
-# ======================== AI ROUTES ========================
-
-@api.post("/ai/generate-tasks")
-async def generate_ai_tasks(
-    tz: Optional[str] = Query(None),
-    user_id: str = Depends(get_current_user)  # authenticated like the other task endpoints
-):
-    """Generate random task suggestions from different categories"""
-    check_rate_limit(user_id, "ai_generate")
-    # v1.5 TZ fix: with a valid tz the suggested date is the user's today;
-    # without it the legacy server date is kept.
-    from habit_system import resolve_tz
-    from streak_system import user_today
-    valid_tz = resolve_tz(tz)
-    today = (user_today(valid_tz) if valid_tz else date.today()).isoformat()
-    
-    # Generate 3-4 random tasks from ALL categories
-    all_categories = list(TASK_POOL.keys())  # Dynamic: ["Transport", "Energy", "Food", "Waste", "Water", "Digital", "Social"]
-    num_tasks = random.randint(3, 4)
-    selected_categories = random.sample(all_categories, k=min(num_tasks, len(all_categories)))
-    
-    generated_tasks = []
-    
-    for category in selected_categories:
-        # Pick random task from imported TASK_POOL
-        task_template = random.choice(TASK_POOL[category])
-        
-        task = {
-            "title": task_template["title"],
-            "details": task_template["details"],
-            "category": category,
-            "date": today,
-            "points": clamp_points(task_template.get("points")),  # same 1-10 range as POST /tasks
-        }
-        
-        generated_tasks.append(task)
-    
-    return {
-        "tasks": generated_tasks,
-        "count": len(generated_tasks)
-    }
+# v2: /ai/generate-tasks was replaced by GET /api/challenges/suggestions (challenge_routes.py).
 
 # ======================== LIFECYCLE HANDLERS ========================
 

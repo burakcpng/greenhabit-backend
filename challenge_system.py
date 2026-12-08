@@ -946,3 +946,32 @@ def delete_team_challenges(db, team_id: str) -> int:
     """When a team is deleted: drop its uncompleted instances and its challenges."""
     remove_team_instances(db, team_id)
     return db.challenges.delete_many({"scope": "team", "teamId": team_id}).deleted_count
+
+
+# ======================== SUGGESTIONS ========================
+
+SUGGESTION_DEFAULT = 3
+SUGGESTION_MAX = 10
+
+
+def suggest_challenges(db, user_id: str, *, category: Optional[str] = None, limit: int = SUGGESTION_DEFAULT,
+                       rng=None) -> List[Dict]:
+    """
+    A few random catalog and team challenges the user hasn't added yet (in any
+    status), never hidden ones, optionally from one category.
+    """
+    import random
+    if category is not None and not is_valid_category(category):
+        raise ChallengeError(422, f"Invalid category '{category}'. Allowed: {sorted(CATEGORY_KEYS)}")
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= SUGGESTION_MAX:
+        raise ChallengeError(422, f"'limit' must be 1-{SUGGESTION_MAX}")
+    team_id = user_team_id(db, user_id)
+    query = {"hidden": {"$ne": True}, "$or": [{"scope": "global"}]}
+    if team_id:
+        query["$or"].append({"scope": "team", "teamId": team_id})
+    if category:
+        query["category"] = category
+    added = {d["challengeId"] for d in db.user_challenges.find({"userId": user_id}, {"challengeId": 1})}
+    candidates = [d for d in db.challenges.find(query) if d["id"] not in added]
+    picked = (rng or random).sample(candidates, k=min(limit, len(candidates)))
+    return [public_challenge(d) for d in picked]

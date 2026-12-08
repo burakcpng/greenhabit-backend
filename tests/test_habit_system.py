@@ -1476,14 +1476,6 @@ class TestSideEffects:
         assert db.tasks.count_documents({"userId": user_id}) == 0
         assert db.habits.count_documents({"userId": "someone-else"}) == 1
 
-    def test_ai_suggestions_use_user_today_only_when_tz_sent(self, client, monkeypatch):
-        import streak_system
-        monkeypatch.setattr(streak_system, "user_today", lambda tz: date(2031, 5, 6))
-        with_tz = client.post("/api/ai/generate-tasks", params={"tz": "Asia/Tokyo"}).json()
-        assert {t["date"] for t in with_tz["tasks"]} == {"2031-05-06"}
-        legacy = client.post("/api/ai/generate-tasks").json()
-        assert {t["date"] for t in legacy["tasks"]} == {date.today().isoformat()}
-
     def test_habit_create_limit_lets_a_new_user_reach_the_cap(self):
         from rate_limiter import RATE_LIMITS
         assert RATE_LIMITS["habit_create"] == {"requests": 50, "window_seconds": 3600}
