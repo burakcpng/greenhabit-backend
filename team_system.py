@@ -28,6 +28,7 @@ DEFAULT_TEAM_SETTINGS = {
     "whoCanShareTasks": "moderator",   # minimum role to share tasks
     "whoCanRemoveMembers": "admin",    # minimum role to kick members
     "whoCanChangeSettings": "admin",   # minimum role to modify these settings
+    "whoCanManageChallenges": "admin", # minimum role to create/edit/hide/reorder team challenges
 }
 
 # Maps setting keys to human-readable action names
@@ -37,6 +38,7 @@ PERMISSION_ACTIONS = {
     "edit_tasks": "whoCanEditTasks",
     "remove_members": "whoCanRemoveMembers",
     "change_settings": "whoCanChangeSettings",
+    "manage_challenges": "whoCanManageChallenges",
 }
 
 
@@ -248,7 +250,11 @@ def delete_team(db, team_id: str, user_id: str) -> Dict:
     
     # Remove all pending team tasks
     db.team_task_shares.delete_many({"teamId": team_id})
-    
+
+    # v2: the team's challenges and everyone's uncompleted instances of them
+    from challenge_system import delete_team_challenges
+    delete_team_challenges(db, team_id)
+
     # Delete team
     db.teams.delete_one({"id": team_id})
     
@@ -271,6 +277,10 @@ def leave_team(db, team_id: str, user_id: str) -> Dict:
     
     # Remove member
     db.team_members.delete_one({"teamId": team_id, "userId": user_id})
+
+    # v2: their uncompleted instances of this team's challenges go; points stay
+    from challenge_system import remove_team_instances
+    remove_team_instances(db, team_id, user_id)
     
     # Update member count
     db.teams.update_one(
@@ -350,6 +360,10 @@ def remove_member(db, team_id: str, actor_id: str, target_user_id: str) -> Dict:
     
     # Remove member
     db.team_members.delete_one({"teamId": team_id, "userId": target_user_id})
+
+    # v2: same as leaving: uncompleted team-challenge instances go, points stay
+    from challenge_system import remove_team_instances
+    remove_team_instances(db, team_id, target_user_id)
     
     # Update member count
     db.teams.update_one(
@@ -1051,6 +1065,8 @@ def handle_user_deletion_teams(db, user_id: str) -> Dict:
             db.teams.delete_one({"_id": team["_id"]})
             db.team_members.delete_many({"teamId": team_id})
             db.team_settings.delete_many({"teamId": team_id})
+            from challenge_system import delete_team_challenges
+            delete_team_challenges(db, team_id)
             print(f"   - Disbanded team: {team.get('name', 'Unknown')}")
         
         # Remove user from teams where they are a member (not creator)

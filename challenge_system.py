@@ -767,3 +767,182 @@ def complete_instance(db, user_id: str, instance_id: str, *, photo_ref: Optional
         refs=points_ledger.completion_refs(completed), created_at=now,
     )
     return completed, entry
+
+
+# ======================== TEAM CHALLENGES ========================
+
+def _team_role(db, team_id: str, user_id: str) -> Optional[str]:
+    from team_system import PermissionManager
+    return PermissionManager.get_member_role(db, team_id, user_id)
+
+
+def can_manage_team_challenges(db, team_id: str, user_id: str) -> bool:
+    from team_system import PermissionManager
+    return PermissionManager.can_perform(db, team_id, user_id, "manage_challenges")
+
+
+def _require_team(db, team_id: str):
+    team = db.teams.find_one({"id": team_id})
+    if not team:
+        raise ChallengeError(404, "Team not found")
+    return team
+
+
+def _require_manager(db, team_id: str, user_id: str):
+    _require_team(db, team_id)
+    if not _team_role(db, team_id, user_id):
+        raise ChallengeError(403, "You are not a member of this team")
+    if not can_manage_team_challenges(db, team_id, user_id):
+        raise ChallengeError(403, "You don't have permission to manage team challenges")
+
+
+def list_team_challenges(db, team_id: str, user_id: str, *, include_hidden: bool = False) -> List[Dict]:
+    """
+    Members see the visible challenges in the team's order. Users who can
+    manage challenges may ask for hidden ones too; they also get
+    hidden/createdBy/updatedBy/updatedAt.
+    """
+    _require_team(db, team_id)
+    if not _team_role(db, team_id, user_id):
+        raise ChallengeError(403, "You are not a member of this team")
+    manager = can_manage_team_challenges(db, team_id, user_id)
+    if include_hidden and not manager:
+        raise ChallengeError(403, "You don't have permission to see hidden team challenges")
+    query = {"scope": "team", "teamId": team_id}
+    if not include_hidden:
+        query["hidden"] = {"$ne": True}
+    docs = list(db.challenges.find(query).sort([("sortOrder", 1), ("createdAt", 1)]))
+    added = added_challenge_ids(db, user_id, [d["id"] for d in docs])
+    return [public_challenge(d, is_added=d["id"] in added, admin=manager) for d in docs]
+
+
+def _next_team_order(db, team_id: str) -> int:
+    last = list(db.challenges.find({"scope": "team", "teamId": team_id}).sort("sortOrder", -1).limit(1))
+    return (last[0].get("sortOrder", -1) + 1) if last else 0
+
+
+def _team_challenge_doc(team_id: str, actor_id: str, values: Dict, sort_order: int, now, seed_key=None) -> Dict:
+    import uuid
+    doc = {"id": str(uuid.uuid4()), **values, "scope": "team", "teamId": team_id, "creatorId": None,
+           "createdBy": actor_id, "updatedBy": actor_id, "repeatable": False, "hidden": False,
+           "sortOrder": sort_order, "createdAt": now, "updatedAt": now}
+    if seed_key is not None:
+        doc["seedKey"] = seed_key
+    return doc
+
+
+def create_team_challenge(db, team_id: str, actor_id: str, *, title, description, category, points) -> Dict:
+    from datetime import datetime
+    _require_manager(db, team_id, actor_id)
+    values = validate_challenge_fields(title, description, category, points)
+    doc = _team_challenge_doc(team_id, actor_id, values, _next_team_order(db, team_id), datetime.utcnow())
+    db.challenges.insert_one(doc)
+    return doc
+
+
+TEAM_EDITABLE = ("title", "description", "category", "points", "hidden")
+
+
+def update_team_challenge(db, team_id: str, actor_id: str, challenge_id: str, changes: Dict) -> Dict:
+    """Edit title/description/category/points or hide/unhide. Existing instances keep their copies."""
+    from datetime import datetime
+    _require_manager(db, team_id, actor_id)
+    challenge = db.challenges.find_one({"id": challenge_id, "scope": "team", "teamId": team_id})
+    if not challenge:
+        raise ChallengeError(404, "Team challenge not found")
+    unknown = set(changes) - set(TEAM_EDITABLE)
+    if unknown:
+        raise ChallengeError(422, f"Unknown fields {sorted(unknown)}. Allowed: {list(TEAM_EDITABLE)}")
+    if not changes:
+        raise ChallengeError(400, "No fields to update")
+    update = validate_challenge_fields(changes.get("title"), changes.get("description"), changes.get("category"),
+                                       changes.get("points"), partial=True)
+    for field in ("title", "description", "category", "points"):
+        if field in changes and changes[field] is None:
+            raise ChallengeError(422, f"'{field}' can't be null")
+    if "hidden" in changes:
+        if not isinstance(changes["hidden"], bool):
+            raise ChallengeError(422, "'hidden' must be true or false")
+        update["hidden"] = changes["hidden"]
+    update.update({"updatedBy": actor_id, "updatedAt": datetime.utcnow()})
+    db.challenges.update_one({"id": challenge_id}, {"$set": update})
+    return db.challenges.find_one({"id": challenge_id})
+
+
+def reorder_team_challenges(db, team_id: str, actor_id: str, ordered_ids) -> List[Dict]:
+    """Set the team's order from the FULL list of its challenge ids (hidden ones included)."""
+    _require_manager(db, team_id, actor_id)
+    if not isinstance(ordered_ids, list) or not all(isinstance(i, str) for i in ordered_ids):
+        raise ChallengeError(422, "'ids' must be a list of challenge ids")
+    if len(set(ordered_ids)) != len(ordered_ids):
+        raise ChallengeError(422, "'ids' contains duplicates")
+    current = {d["id"] for d in db.challenges.find({"scope": "team", "teamId": team_id}, {"id": 1})}
+    if set(ordered_ids) != current:
+        missing, extra = sorted(current - set(ordered_ids)), sorted(set(ordered_ids) - current)
+        raise ChallengeError(422, f"'ids' must list every challenge of this team exactly once "
+                                  f"(missing: {missing}, unknown: {extra})")
+    for position, challenge_id in enumerate(ordered_ids):
+        db.challenges.update_one({"id": challenge_id, "teamId": team_id}, {"$set": {"sortOrder": position}})
+    return list_team_challenges(db, team_id, actor_id, include_hidden=True)
+
+
+def bulk_create_team_challenges(db, team_id: str, actor_id: str, body, *, dry_run: bool = False) -> Dict:
+    """
+    Create up to BULK_MAX team challenges from seed-format entries, all or nothing.
+    Accepts {"challenges": [...]} or a whole seed document (version/categories/challenges).
+    Keys are stored as seedKey (scoped to this team), so a later seed-script run updates them.
+    A key that already exists in this team is an error (bulk only creates).
+    Returns {"valid", "errors", "count", "created": [ids]} (created is empty on dry runs).
+    """
+    from datetime import datetime
+    _require_manager(db, team_id, actor_id)
+    if not isinstance(body, dict):
+        return {"valid": False, "errors": ["the body must be a JSON object"], "count": 0, "created": []}
+    entries = body.get("challenges")
+    errors = validate_seed_document({k: v for k, v in body.items() if k in ("version", "categories", "challenges")})
+    if isinstance(entries, list) and len(entries) > BULK_MAX:
+        errors.append(f"at most {BULK_MAX} challenges per request (got {len(entries)})")
+    if not errors:
+        errors += profanity_errors(entries)
+        keys = [e["key"] for e in entries]
+        taken = {d["seedKey"] for d in db.challenges.find(
+            {"scope": "team", "teamId": team_id, "seedKey": {"$in": keys}}, {"seedKey": 1})}
+        errors += [f"{key}: this key already exists in the team" for key in keys if key in taken]
+    count = len(entries) if isinstance(entries, list) else 0
+    if errors or dry_run:
+        return {"valid": not errors, "errors": errors, "count": count, "created": []}
+
+    now = datetime.utcnow()
+    order = _next_team_order(db, team_id)
+    docs = []
+    for offset, entry in enumerate(entries):
+        values = {field: entry[field].strip() if isinstance(entry[field], str) else entry[field]
+                  for field in ("title", "description", "category", "points")}
+        docs.append(_team_challenge_doc(team_id, actor_id, values, order + offset, now, seed_key=entry["key"]))
+    try:
+        db.challenges.insert_many(docs, ordered=True)
+    except Exception:
+        # All or nothing: remove whatever part of this batch got in (e.g. a concurrent duplicate key).
+        db.challenges.delete_many({"id": {"$in": [d["id"] for d in docs]}})
+        raise ChallengeError(409, "The challenges could not be saved; nothing was created. Please try again.")
+    return {"valid": True, "errors": [], "count": len(docs), "created": [d["id"] for d in docs]}
+
+
+# ======================== TEAM CLEANUP ========================
+
+def remove_team_instances(db, team_id: str, user_id: Optional[str] = None) -> int:
+    """
+    Leaving / being removed from a team (or the team going away) removes the
+    user's UNCOMPLETED instances of that team's challenges. Completed ones and
+    earned points stay.
+    """
+    query = {"sourceTeamId": team_id, "status": "active"}
+    if user_id:
+        query["userId"] = user_id
+    return db.user_challenges.delete_many(query).deleted_count
+
+
+def delete_team_challenges(db, team_id: str) -> int:
+    """When a team is deleted: drop its uncompleted instances and its challenges."""
+    remove_team_instances(db, team_id)
+    return db.challenges.delete_many({"scope": "team", "teamId": team_id}).deleted_count

@@ -190,3 +190,91 @@ def delete_my_challenge(instance_id: str, user_id: str = Depends(get_current_use
     except cs.ChallengeError as e:
         raise _http(e)
     return {"success": True}
+
+
+# ======================== TEAM CHALLENGES ========================
+# Gated by the team setting whoCanManageChallenges (default: admin and above;
+# the owner can always manage). Deleting isn't offered: hiding covers it.
+
+@router.get("/teams/{team_id}/challenges")
+def get_team_challenges(
+    team_id: str,
+    includeHidden: bool = Query(False),
+    user_id: str = Depends(get_current_user),
+):
+    try:
+        challenges = cs.list_team_challenges(_db(), team_id, user_id, include_hidden=includeHidden)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"challenges": challenges, "count": len(challenges)})
+
+
+class TeamChallengePayload(BaseModel):
+    title: str = Field(..., max_length=cs.TITLE_MAX)
+    description: str = Field(..., max_length=cs.DESCRIPTION_MAX)
+    category: str
+    points: StrictInt
+
+
+@router.post("/teams/{team_id}/challenges", status_code=201)
+def create_team_challenge(team_id: str, payload: TeamChallengePayload, user_id: str = Depends(get_current_user)):
+    check_rate_limit(user_id, "team_challenge_manage")
+    try:
+        doc = cs.create_team_challenge(_db(), team_id, user_id, title=payload.title,
+                                       description=payload.description, category=payload.category,
+                                       points=payload.points)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"challenge": cs.public_challenge(doc, admin=True)})
+
+
+@router.patch("/teams/{team_id}/challenges/{challenge_id}")
+def update_team_challenge(
+    team_id: str,
+    challenge_id: str,
+    changes: dict = Body(...),
+    user_id: str = Depends(get_current_user),
+):
+    """Edit title/description/category/points, or hide/unhide with {"hidden": true|false}."""
+    check_rate_limit(user_id, "team_challenge_manage")
+    try:
+        doc = cs.update_team_challenge(_db(), team_id, user_id, challenge_id, changes)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"challenge": cs.public_challenge(doc, admin=True)})
+
+
+class ReorderPayload(BaseModel):
+    ids: list
+
+
+@router.put("/teams/{team_id}/challenges/order")
+def reorder_team_challenges(team_id: str, payload: ReorderPayload, user_id: str = Depends(get_current_user)):
+    """Full ordered list of the team's challenge ids (hidden ones included)."""
+    check_rate_limit(user_id, "team_challenge_manage")
+    try:
+        challenges = cs.reorder_team_challenges(_db(), team_id, user_id, payload.ids)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"challenges": challenges, "count": len(challenges)})
+
+
+@router.post("/teams/{team_id}/challenges/bulk")
+def bulk_create_team_challenges(
+    team_id: str,
+    body: dict = Body(...),
+    dryRun: bool = Query(False),
+    user_id: str = Depends(get_current_user),
+):
+    """
+    Up to 100 team challenges in the seed-file format, all or nothing.
+    ?dryRun=true returns the validation report without writing.
+    """
+    check_rate_limit(user_id, "team_challenge_manage")
+    try:
+        report = cs.bulk_create_team_challenges(_db(), team_id, user_id, body, dry_run=dryRun)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    if not report["valid"]:
+        raise HTTPException(status_code=422, detail={"message": "Nothing was created", **report})
+    return report
