@@ -43,7 +43,7 @@ async def create_task_share(
         "recipientId": recipient_id,
         "taskTitle": task_data.get("title", ""),
         "taskDetails": task_data.get("details", ""),
-        "taskCategory": task_data.get("category", "Other"),
+        "taskCategory": task_data.get("category", "other"),
         "taskPoints": clamp_points(task_data.get("points")),
         "status": "pending",
         "createdAt": datetime.utcnow(),

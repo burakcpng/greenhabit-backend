@@ -167,7 +167,7 @@ class TestAiSuggestions:
 class TestCreatorType:
     @pytest.mark.parametrize("sent", ["system", "user", "admin", None])
     def test_post_tasks_always_stores_user(self, db, client, sent):
-        body = {"title": "My task", "details": "", "category": "Energy", "date": "2030-01-01"}
+        body = {"title": "My task", "details": "", "category": "physical", "date": "2030-01-01"}
         if sent is not None:
             body["creatorType"] = sent
         response = client.post("/api/tasks", json=body)
@@ -176,7 +176,7 @@ class TestCreatorType:
 
     def test_client_cannot_hide_its_task_as_system(self, db, client, user_id):
         """A forged "system" task would vanish from the profile list and show as "Green Habit"."""
-        client.post("/api/tasks", json={"title": "Visible", "details": "", "category": "Energy",
+        client.post("/api/tasks", json={"title": "Visible", "details": "", "category": "physical",
                                         "date": "2030-01-01", "creatorType": "system"})
         listed = client.get("/api/tasks", params={"date": "2030-01-01"}).json()
         assert [(t["title"], t["creatorType"], t["creatorName"]) for t in listed] == [("Visible", "user", None)]
@@ -186,7 +186,7 @@ class TestCreatorType:
 
     def test_server_side_system_tasks_still_display_as_system(self, db, client, user_id):
         db.tasks.insert_one({"id": "sys-1", "userId": user_id, "title": "Catalog", "details": "",
-                             "category": "Energy", "date": "2030-01-02", "creatorType": "system",
+                             "category": "physical", "date": "2030-01-02", "creatorType": "system",
                              "isCompleted": False, "createdAt": datetime.utcnow()})
         listed = client.get("/api/tasks", params={"date": "2030-01-02"}).json()
         assert listed[0]["creatorType"] == "system" and listed[0]["creatorName"] == "Green Habit"
@@ -215,7 +215,7 @@ def share_targets(db, user_id):
 
 
 def _share(client, kind, targets, **fields):
-    body = {"title": "Plant a tree", "details": "", "category": "Other"}
+    body = {"title": "Plant a tree", "details": "", "category": "other"}
     body.update(fields)
     if kind == "friend":
         return client.post("/api/shares", json={"recipientId": targets["friend"], **body})
@@ -234,7 +234,7 @@ def _stored_share_count(db):
 
 class TestShareCategories:
     @pytest.mark.parametrize("kind", SHARE_KINDS)
-    @pytest.mark.parametrize("category", ["Gardening", "other", "", "Energy ", "<b>x</b>"])
+    @pytest.mark.parametrize("category", ["Gardening", "Other", "", "physical ", "Energy", "<b>x</b>"])
     def test_unknown_category_is_rejected(self, db, client, share_targets, kind, category):
         response = _share(client, kind, share_targets, category=category)
         assert response.status_code == 422, response.text
@@ -255,7 +255,7 @@ class TestShareCategories:
             response = client.post(f"/api/teams/{share_targets['team_id']}/share-task", json=body)
             stored = db.team_task_shares.find_one({})
         assert response.status_code == 200, response.text
-        assert stored["taskCategory"] == "Other"
+        assert stored["taskCategory"] == "other"
 
     def test_tasks_and_habits_keep_the_same_whitelist(self, client):
         bad_task = client.post("/api/tasks", json={"title": "x", "details": "", "category": "Gardening"})
@@ -288,7 +288,7 @@ class TestShareRateLimit:
         other = f"other-{uuid.uuid4()}"
         _add_profile(db, other)
         server.app.dependency_overrides[get_current_user] = lambda: other
-        response = client.post("/api/shares", json={"recipientId": user_id, "title": "Hi", "category": "Other"})
+        response = client.post("/api/shares", json={"recipientId": user_id, "title": "Hi", "category": "other"})
         assert response.status_code == 200, response.text
 
 
@@ -299,7 +299,7 @@ class TestOldShareLinks:
     def old_link(self, db):
         def insert(points, share_id="OLD001", **extra):
             db.shared_tasks.insert_one({"shareId": share_id, "creatorId": "old-user", "title": "Old link",
-                                        "details": "From v1", "category": "Energy", "points": points,
+                                        "details": "From v1", "category": "physical", "points": points,
                                         "createdAt": datetime.utcnow(), **extra})
             return share_id
         return insert

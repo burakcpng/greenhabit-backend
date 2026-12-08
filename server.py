@@ -656,9 +656,12 @@ def get_tasks(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch tasks: {str(e)}")
 
-_ALLOWED_TASK_CATEGORIES = {
-    "Energy", "Water", "Waste", "Transport", "Food", "Digital", "Social", "Other"
-}
+# v2: tasks, habits, every share type and challenges use the same 8 categories.
+from challenge_system import (
+    CATEGORY_KEYS as _CHALLENGE_CATEGORY_KEYS,
+    CHALLENGE_CATEGORIES as _CHALLENGE_CATEGORIES,
+)
+_ALLOWED_TASK_CATEGORIES = set(_CHALLENGE_CATEGORY_KEYS)
 
 
 def _validate_task_category(category: Optional[str]):
@@ -1427,7 +1430,7 @@ async def get_preferences(user_id: str = Depends(get_current_user)):
             prefs = {
                 "userId": user_id,
                 "country": "EU",
-                "interests": ["Energy", "Water", "Waste", "Transport", "Food", "Digital", "Social"],
+                "interests": [key for key, _ in _CHALLENGE_CATEGORIES],
                 "language": "en"
             }
             db.preferences.insert_one(prefs)
@@ -1455,7 +1458,12 @@ async def update_preferences(
         if country:
             update_data["country"] = country
         if interests:
-            update_data["interests"] = interests
+            # v2: interests are challenge categories
+            unknown = [i for i in interests if i not in _ALLOWED_TASK_CATEGORIES]
+            if unknown:
+                raise HTTPException(status_code=422, detail=f"Unknown interests {unknown}. "
+                                                            f"Allowed: {sorted(_ALLOWED_TASK_CATEGORIES)}")
+            update_data["interests"] = list(dict.fromkeys(interests))
         if language:
             update_data["language"] = language
         
@@ -2485,7 +2493,7 @@ class TaskSharePayload(BaseModel):
     recipientId: str
     title: str = Field(..., min_length=1, max_length=200)   # same limits as POST /tasks
     details: str = Field("", max_length=1000)
-    category: str = "Other"
+    category: str = "other"
     points: Optional[int] = None   # used only without an owned taskId; clamped to 1-10
     taskId: Optional[str] = None   # source task: its stored points are used
 
@@ -2633,7 +2641,7 @@ class InviteToTeamPayload(BaseModel):
 class ShareTaskToTeamPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)   # same limits as POST /tasks
     details: str = Field("", max_length=1000)
-    category: str = "Other"
+    category: str = "other"
     points: Optional[int] = None   # used only without an owned taskId; clamped to 1-10
     taskId: Optional[str] = None   # source task: its stored points are used
 

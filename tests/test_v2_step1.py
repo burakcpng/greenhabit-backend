@@ -72,7 +72,7 @@ def add_profile(db, uid: str, name: str = "Someone"):
 
 
 def create_task(client, **fields) -> dict:
-    body = {"title": "Walk to the shop", "details": "", "category": "Transport",
+    body = {"title": "Walk to the shop", "details": "", "category": "travel_culture",
             "date": "2030-01-01"}
     body.update(fields)
     response = client.post("/api/tasks", json=body)
@@ -125,7 +125,7 @@ class TestTaskAndHabitPoints:
 
     def test_non_integer_points_are_rejected(self, client):
         response = client.post("/api/tasks", json={
-            "title": "x", "details": "", "category": "Energy", "points": "lots"})
+            "title": "x", "details": "", "category": "physical", "points": "lots"})
         assert response.status_code == 422
 
     def test_task_document_has_no_co2_fields(self, db, client):
@@ -135,7 +135,7 @@ class TestTaskAndHabitPoints:
         assert doc["points"] == 4    # client co2 is ignored, points are not derived from it
 
     def test_habit_points_clamped_default_and_copied_to_instances(self, db, client):
-        body = {"title": "Stretch", "category": "Social", "recurrence": {"type": "daily"}}
+        body = {"title": "Stretch", "category": "social_home", "recurrence": {"type": "daily"}}
         default = client.post("/api/habits?tz=UTC", json=body).json()["habit"]
         assert default["points"] == 3 and not (CO2_KEYS & set(default))
 
@@ -217,7 +217,7 @@ class TestFriendShares:
         return uid
 
     def share(self, client, recipient, **fields):
-        body = {"recipientId": recipient, "title": "Cycle today", "details": "", "category": "Transport"}
+        body = {"recipientId": recipient, "title": "Cycle today", "details": "", "category": "travel_culture"}
         body.update(fields)
         return client.post("/api/shares", json=body)
 
@@ -260,7 +260,7 @@ class TestFriendShares:
     def test_accept_clamps_points_of_old_share_documents(self, db, client, user_id, recipient):
         share_id = db.task_shares.insert_one({
             "senderId": user_id, "senderName": "Sender", "recipientId": recipient,
-            "taskTitle": "Old share", "taskDetails": "", "taskCategory": "Energy",
+            "taskTitle": "Old share", "taskDetails": "", "taskCategory": "physical",
             "taskPoints": 1_000_000, "taskEstimatedImpact": "Saves ~1kg CO₂",
             "taskPhotoData": "aGVsbG8=", "status": "pending", "createdAt": datetime.utcnow(),
         }).inserted_id
@@ -293,7 +293,7 @@ class TestTeamShares:
         return team_id, member
 
     def share(self, client, team_id, **fields):
-        body = {"title": "Beach clean-up", "details": "", "category": "Social"}
+        body = {"title": "Beach clean-up", "details": "", "category": "social_home"}
         body.update(fields)
         return client.post(f"/api/teams/{team_id}/share-task", json=body)
 
@@ -319,7 +319,7 @@ class TestTeamShares:
         db.team_task_shares.insert_one({
             "id": "old-team-share", "groupShareId": "g", "teamId": team_id, "teamName": "Volunteers",
             "senderId": user_id, "senderName": "Owner", "recipientId": member,
-            "taskTitle": "Old", "taskDetails": "", "taskCategory": "Social",
+            "taskTitle": "Old", "taskDetails": "", "taskCategory": "social_home",
             "taskPoints": 5000, "taskEstimatedImpact": "Saves ~1kg CO₂",
             "status": "pending", "createdAt": datetime.utcnow(), "updatedAt": datetime.utcnow(),
         })
@@ -336,12 +336,12 @@ class TestTeamShares:
 
 class TestShareLinks:
     def test_points_clamped_and_profanity_rejected(self, db, client):
-        ok = client.post("/api/share", json={"title": "Cycle", "details": "", "category": "Transport",
+        ok = client.post("/api/share", json={"title": "Cycle", "details": "", "category": "travel_culture",
                                              "points": 1000})
         assert ok.status_code == 200, ok.text
         assert db.shared_tasks.find_one({"shareId": ok.json()["shareId"]})["points"] == 10
 
-        bad = client.post("/api/share", json={"title": "fuck this", "category": "Transport"})
+        bad = client.post("/api/share", json={"title": "fuck this", "category": "travel_culture"})
         assert bad.status_code == 422
 
     def test_page_escapes_database_values(self, db, client):

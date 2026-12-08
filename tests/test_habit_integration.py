@@ -59,31 +59,31 @@ def legacy_task_documents():
     now = datetime.utcnow()
     return [
         # Normal manual tasks: several for the same user on the same day
-        {"id": str(uuid.uuid4()), "userId": USER, "title": "Legacy A", "details": "", "category": "Energy",
+        {"id": str(uuid.uuid4()), "userId": USER, "title": "Legacy A", "details": "", "category": "physical",
          "date": "2026-06-01", "points": 10, "estimatedImpact": "Saves ~1.0kg CO₂", "co2Kg": 1.0,
          "evidenceImagePath": None, "creatorType": "user", "sharedBy": None,
          "isCompleted": False, "completedAt": None, "createdAt": now, "updatedAt": now},
-        {"id": str(uuid.uuid4()), "userId": USER, "title": "Legacy B", "details": "", "category": "Water",
+        {"id": str(uuid.uuid4()), "userId": USER, "title": "Legacy B", "details": "", "category": "calm_mental",
          "date": "2026-06-01", "points": 5, "estimatedImpact": "Saves ~0.5kg CO₂", "co2Kg": 0.5,
          "creatorType": "system", "isCompleted": True, "completedAt": now,
          "earnedPoints": 12, "bonuses": {"streak": 2, "category": 5, "time": 0},
          "createdAt": now, "updatedAt": now},
-        {"id": str(uuid.uuid4()), "userId": USER, "title": "Legacy C (reversed)", "details": "", "category": "Food",
+        {"id": str(uuid.uuid4()), "userId": USER, "title": "Legacy C (reversed)", "details": "", "category": "food_cooking",
          "date": "2026-06-01", "points": 8, "estimatedImpact": "", "isCompleted": False,
          "wasReversed": True, "likeCount": 3, "addCount": 1, "createdAt": now, "updatedAt": now},
         # Very old task: no custom `id` (addressed by _id), no creatorType
-        {"userId": USER, "title": "Legacy D (no id)", "details": "", "category": "Waste",
+        {"userId": USER, "title": "Legacy D (no id)", "details": "", "category": "other",
          "date": "2026-06-01", "points": 10, "isCompleted": False, "createdAt": now},
         # Accepted team share: extra keys, no co2Kg
         {"id": str(uuid.uuid4()), "userId": USER, "title": "Legacy E (team share)", "details": "",
-         "category": "Social", "date": "2026-06-02", "points": 10, "estimatedImpact": None,
+         "category": "social_home", "date": "2026-06-02", "points": 10, "estimatedImpact": None,
          "isCompleted": False, "sharedBy": "someone", "sharedByTeam": "team-1",
          "createdAt": now, "updatedAt": now},
         # Malformed: no date at all
         {"id": str(uuid.uuid4()), "userId": USER, "title": "Legacy F (no date)", "isCompleted": False,
          "createdAt": now},
         # Another user, same day
-        {"id": str(uuid.uuid4()), "userId": "it-user-2", "title": "Other user", "category": "Energy",
+        {"id": str(uuid.uuid4()), "userId": "it-user-2", "title": "Other user", "category": "physical",
          "date": "2026-06-01", "points": 10, "isCompleted": False, "createdAt": now, "updatedAt": now},
     ]
 
@@ -187,7 +187,7 @@ class TestPartialUniqueIndex:
 
 def make_habit(database, **overrides):
     body = {
-        "title": "Bike to work", "details": "", "category": "Transport", "points": 7,
+        "title": "Bike to work", "details": "", "category": "travel_culture", "points": 7,
         "time": "08:00", "recurrence": {"type": "daily"}, "reminderOffsets": [0, 15],
     }
     body.update(overrides)
@@ -221,7 +221,7 @@ class TestMaterializationOnRealServer:
         db.tasks.insert_many(legacy)
         run_all_startup_index_creation(db)
         make_habit(db)
-        make_habit(db, title="Short shower", category="Water", points=2)
+        make_habit(db, title="Short shower", category="calm_mental", points=2)
 
         before = db.tasks.count_documents({"userId": USER, "date": day()})
         assert habit_system.materialize_day(db, USER, habit_system.today_for("UTC")) == 2
