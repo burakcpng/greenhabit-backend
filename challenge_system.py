@@ -975,3 +975,114 @@ def suggest_challenges(db, user_id: str, *, category: Optional[str] = None, limi
     candidates = [d for d in db.challenges.find(query) if d["id"] not in added]
     picked = (rng or random).sample(candidates, k=min(limit, len(candidates)))
     return [public_challenge(d) for d in picked]
+
+
+# ======================== COMPLETED CHALLENGES (profiles, ranking, export, calendar) ========================
+
+def all_hidden_challenge_ids(db) -> List[str]:
+    """Hidden challenges are few (moderation); used to filter derived lists and counts."""
+    return [d["id"] for d in db.challenges.find({"hidden": True}, {"id": 1})]
+
+
+def _completed_query(user_id: str, hidden: Iterable, since=None) -> Dict:
+    query = {"userId": user_id, "status": "completed"}
+    hidden = list(hidden)
+    if hidden:
+        query["challengeId"] = {"$nin": hidden}
+    if since is not None:
+        query["completedAt"] = {"$gte": since}
+    return query
+
+
+def count_completed(db, user_id: str, *, since=None, hidden: Optional[Iterable] = None) -> int:
+    hidden = all_hidden_challenge_ids(db) if hidden is None else hidden
+    return db.user_challenges.count_documents(_completed_query(user_id, hidden, since))
+
+
+def completed_counts_by_user(db, user_ids: Optional[Iterable[str]] = None) -> Dict[str, int]:
+    match = {"status": "completed"}
+    hidden = all_hidden_challenge_ids(db)
+    if hidden:
+        match["challengeId"] = {"$nin": hidden}
+    if user_ids is not None:
+        match["userId"] = {"$in": list(user_ids)}
+    return {d["_id"]: d["count"] for d in db.user_challenges.aggregate(
+        [{"$match": match}, {"$group": {"_id": "$userId", "count": {"$sum": 1}}}])}
+
+
+def completed_entry(instance: Dict, *, owner_view: bool) -> Dict:
+    """One row of a profile's completed-challenges list."""
+    entry = {
+        "id": instance["id"],
+        "challengeId": instance["challengeId"],
+        "title": instance.get("title", ""),
+        "category": instance.get("category", DEFAULT_CATEGORY),
+        "pointsEarned": int(instance.get("pointsAwarded") or 0),
+        "completedAt": instance.get("completedAt"),
+        "completionLocalDate": instance.get("completionLocalDate"),
+    }
+    if owner_view:
+        entry["photoRef"] = instance.get("photoRef")     # device-only, owner only
+    return entry
+
+
+COMPLETED_PAGE_DEFAULT = 10
+COMPLETED_PAGE_MAX = 50
+
+
+def list_completed(db, user_id: str, *, owner_view: bool, cursor: Optional[str] = None,
+                   limit: int = COMPLETED_PAGE_DEFAULT) -> Dict:
+    """
+    Completed challenges, newest first, keyset-paginated on (completedAt, id).
+    Instances of hidden challenges are left out. Returns {"challenges", "nextCursor"}.
+    """
+    import base64
+    from datetime import datetime
+
+    if not isinstance(limit, int) or not 1 <= limit <= COMPLETED_PAGE_MAX:
+        raise ChallengeError(422, f"'limit' must be 1-{COMPLETED_PAGE_MAX}")
+    query = _completed_query(user_id, all_hidden_challenge_ids(db))
+    if cursor:
+        try:
+            stamp, last_id = base64.urlsafe_b64decode(cursor.encode()).decode().rsplit("|", 1)
+            when = datetime.fromisoformat(stamp)
+        except Exception:
+            raise ChallengeError(422, "Invalid cursor")
+        query["$or"] = [{"completedAt": {"$lt": when}}, {"completedAt": when, "id": {"$lt": last_id}}]
+    rows = list(db.user_challenges.find(query).sort([("completedAt", -1), ("id", -1)]).limit(limit + 1))
+    next_cursor = None
+    if len(rows) > limit:
+        rows = rows[:limit]
+        last = rows[-1]
+        next_cursor = base64.urlsafe_b64encode(f"{last['completedAt'].isoformat()}|{last['id']}".encode()).decode()
+    return {"challenges": [completed_entry(r, owner_view=owner_view) for r in rows], "nextCursor": next_cursor}
+
+
+def calendar_challenge_counts(db, user_id: str, year: int, month: int) -> List[Dict]:
+    """Per day of the month: challenges planned on it and challenges completed on it."""
+    import calendar
+    _, last_day = calendar.monthrange(year, month)
+    start, end = f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last_day:02d}"
+    hidden = all_hidden_challenge_ids(db)
+    base = {"userId": user_id}
+    if hidden:
+        base["challengeId"] = {"$nin": hidden}
+    days: Dict[str, Dict[str, int]] = {}
+    for inst in db.user_challenges.find({**base, "plannedDate": {"$gte": start, "$lte": end}}, {"plannedDate": 1}):
+        days.setdefault(inst["plannedDate"], {"plannedCount": 0, "completedCount": 0})["plannedCount"] += 1
+    for inst in db.user_challenges.find({**base, "status": "completed",
+                                         "completionLocalDate": {"$gte": start, "$lte": end}},
+                                        {"completionLocalDate": 1}):
+        days.setdefault(inst["completionLocalDate"], {"plannedCount": 0, "completedCount": 0})["completedCount"] += 1
+    return [{"date": day, **counts} for day, counts in sorted(days.items())]
+
+
+def export_completed(db, user_id: str, year: int, month: int) -> List[Dict]:
+    """Completed challenges whose completion day falls in the month (owner view, oldest first)."""
+    import calendar
+    _, last_day = calendar.monthrange(year, month)
+    start, end = f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last_day:02d}"
+    query = _completed_query(user_id, all_hidden_challenge_ids(db))
+    query["completionLocalDate"] = {"$gte": start, "$lte": end}
+    rows = db.user_challenges.find(query).sort([("completionLocalDate", 1), ("completedAt", 1)])
+    return [completed_entry(r, owner_view=True) for r in rows]

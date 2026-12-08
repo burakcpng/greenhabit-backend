@@ -295,6 +295,21 @@ def leave_team(db, team_id: str, user_id: str) -> Dict:
 
 # ======================== TEAM MEMBERS ========================
 
+def member_activity_since_joining(db, membership: Dict) -> Dict:
+    """
+    v2: a member's points (ledger entries) and completed challenges since they
+    joined this team. Used by the member list, team stats and the leaderboard.
+    """
+    from challenge_system import count_completed
+    from points_ledger import total_points
+    since = membership.get("joinedAt")
+    user_id = membership["userId"]
+    return {
+        "pointsSinceJoining": total_points(db, user_id, since=since),
+        "challengesCompletedSinceJoining": count_completed(db, user_id, since=since),
+    }
+
+
 def get_team_members(db, team_id: str) -> List[Dict]:
     """Get all members of a team (hides banned users)"""
     members_cursor = db.team_members.find({"teamId": team_id}).sort("joinedAt", 1)
@@ -311,19 +326,17 @@ def get_team_members(db, team_id: str) -> List[Dict]:
         
         user_profile = db.user_profiles.find_one({"userId": m["userId"]})
         
-        # Get user stats
-        from rewards_system import get_user_profile
-        user_stats = get_user_profile(db, m["userId"])
-        
+        from points_ledger import level_for, total_points
+        activity = member_activity_since_joining(db, m)
+
         member = {
             "userId": m["userId"],
             "displayName": user_profile.get("displayName", "GreenHabit User") if user_profile else "GreenHabit User",
             "role": m["role"],
             "canShareTasks": m.get("canShareTasks", False),
             "joinedAt": m["joinedAt"].isoformat() + "Z" if m.get("joinedAt") else None,
-            "totalPoints": user_stats.get("totalPoints", 0),
-            "tasksCompleted": user_stats.get("tasksCompleted", 0),
-            "level": user_stats.get("level", 1)  # ✅ ADDED: Level needed for UI
+            **activity,                                                   # since joining this team
+            "level": level_for(total_points(db, m["userId"]))             # lifetime level
         }
         members.append(member)
     
@@ -760,67 +773,54 @@ def reject_team_task(db, share_id: str, user_id: str) -> Dict:
 # ======================== TEAM STATS & LEADERBOARD ========================
 
 def get_team_stats(db, team_id: str) -> Dict:
-    """Get aggregated team stats"""
+    """
+    Team totals (v2): the sum of each member's ledger points and completed
+    challenges since they joined this team. Points earned before joining, or
+    by people who left, don't count.
+    """
     team = db.teams.find_one({"id": team_id})
     if not team:
         return {}
-    
-    members = list(db.team_members.find({"teamId": team_id}))
-    user_ids = [m["userId"] for m in members]
-    
-    # Aggregate stats for all team members
+
     total_points = 0
-    tasks_completed = 0
-    
-    for user_id in user_ids:
-        from rewards_system import get_user_profile
-        profile = get_user_profile(db, user_id)
-        total_points += profile.get("totalPoints", 0)
-        tasks_completed += profile.get("tasksCompleted", 0)
-    
+    challenges_completed = 0
+    for membership in db.team_members.find({"teamId": team_id}):
+        activity = member_activity_since_joining(db, membership)
+        total_points += activity["pointsSinceJoining"]
+        challenges_completed += activity["challengesCompletedSinceJoining"]
+
     return {
         "teamId": team_id,
         "teamName": team["name"],
         "memberCount": team["memberCount"],
         "totalPoints": total_points,
-        "tasksCompleted": tasks_completed
+        "challengesCompleted": challenges_completed,
     }
 
 
 def get_team_leaderboard(db, team_id: str) -> List[Dict]:
-    """Get leaderboard for team members (hides banned users)"""
-    members = list(db.team_members.find({"teamId": team_id}))
-    
-    # Get banned user IDs to hide from leaderboard
+    """
+    Team leaderboard (v2): members ranked by points earned since they joined
+    this team (ledger entries after joinedAt). Banned users are hidden.
+    """
     from social_system import get_banned_user_ids
     banned_users = set(get_banned_user_ids(db))
-    
+
     leaderboard = []
-    for m in members:
-        # Skip banned users
+    for m in db.team_members.find({"teamId": team_id}):
         if m["userId"] in banned_users:
             continue
-        
         user_profile = db.user_profiles.find_one({"userId": m["userId"]})
-        
-        from rewards_system import get_user_profile
-        stats = get_user_profile(db, m["userId"])
-        
         leaderboard.append({
             "userId": m["userId"],
             "displayName": user_profile.get("displayName", "GreenHabit User") if user_profile else "GreenHabit User",
             "role": m["role"],
-            "totalPoints": stats.get("totalPoints", 0),
-            "tasksCompleted": stats.get("tasksCompleted", 0)
+            **member_activity_since_joining(db, m),
         })
-    
-    # Sort by total points descending
-    leaderboard.sort(key=lambda x: x["totalPoints"], reverse=True)
-    
-    # Add rank
+
+    leaderboard.sort(key=lambda x: x["pointsSinceJoining"], reverse=True)
     for i, entry in enumerate(leaderboard):
         entry["rank"] = i + 1
-    
     return leaderboard
 
 

@@ -324,7 +324,6 @@ def login_with_google(payload: GoogleLoginPayload):
                     "userId": user_id,
                     "displayName": display_name,
                     "bio": "",
-                    "totalPoints": 0,
                     "createdAt": current_time
                 }},
                 upsert=True
@@ -530,7 +529,6 @@ def email_register(payload: EmailRegisterPayload, request: Request):
             "userId": user_id,
             "displayName": username,
             "bio": "",
-            "totalPoints": 0,
             "createdAt": current_time
         }},
         upsert=True
@@ -1415,7 +1413,17 @@ def get_profile(user_id: str = Depends(get_current_user)):
         # ✅ Streak v2: Read stored streak from user_profiles (O(1))
         profile["currentStreak"] = profile.get("currentStreak", 0)
         profile["longestStreak"] = profile.get("longestStreak", 0)
-        
+
+        # v2: points and level from the points ledger, completions from challenges
+        from points_ledger import level_for, total_points
+        from challenge_system import count_completed
+        points = total_points(db, user_id)
+        profile["totalPoints"] = points
+        profile["level"] = level_for(points)
+        profile["challengesCompleted"] = count_completed(db, user_id)
+        profile.pop("tasksCompleted", None)
+        profile.pop("totalTasksCompleted", None)
+
         return profile
     except HTTPException:
         raise
@@ -3062,6 +3070,10 @@ def get_calendar_endpoint(
             except Exception as habit_err:
                 print(f"⚠️ Habit calendar counts failed (non-blocking): {habit_err}")
 
+        # v2: challenges planned / completed per day (tasks and habits stay in "days")
+        from challenge_system import calendar_challenge_counts
+        calendar_data["challengeCounts"] = calendar_challenge_counts(db, user_id, year, month)
+
         return calendar_data
     except HTTPException:
         raise
@@ -3081,7 +3093,7 @@ def export_tasks_endpoint(
     month: int = Query(...),
     user_id: str = Depends(get_current_user)
 ):
-    """Get all completed tasks for export (PDF generation)"""
+    """Completed tasks and completed challenges of a month, for export (PDF generation)."""
     try:
         db = get_db()
         
@@ -3091,18 +3103,20 @@ def export_tasks_endpoint(
             raise HTTPException(status_code=400, detail="Invalid year")
         
         from social_system import get_tasks_for_export
-        
-        tasks = get_tasks_for_export(db, user_id, year, month)
-        
-        # Calculate summary
-        total_points = sum(t.get("earnedPoints", t.get("points", 0)) for t in tasks)
-        
+        from challenge_system import export_completed
+
+        tasks = get_tasks_for_export(db, user_id, year, month)          # v2: tasks carry no points
+        challenges = export_completed(db, user_id, year, month)
+
         return {
             "tasks": tasks,
             "count": len(tasks),
+            "challenges": [{**c, "completedAt": c["completedAt"].isoformat() + "Z" if c.get("completedAt") else None}
+                           for c in challenges],
+            "challengeCount": len(challenges),
             "year": year,
             "month": month,
-            "totalPoints": total_points
+            "totalPoints": sum(c["pointsEarned"] for c in challenges)    # points earned that month
         }
     except HTTPException:
         raise

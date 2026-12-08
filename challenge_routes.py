@@ -293,3 +293,40 @@ def bulk_create_team_challenges(
     if not report["valid"]:
         raise HTTPException(status_code=422, detail={"message": "Nothing was created", **report})
     return report
+
+
+# ======================== PROFILES: COMPLETED CHALLENGES ========================
+
+@router.get("/users/{target_id}/completed-challenges")
+def get_completed_challenges(
+    target_id: str,
+    cursor: Optional[str] = Query(None),
+    limit: int = Query(cs.COMPLETED_PAGE_DEFAULT),
+    user_id: str = Depends(get_current_user),
+):
+    """
+    Completed challenges of a profile, newest first, paginated. Same rules as
+    the profile itself: blocked (either way) or banned profiles are 403; a
+    private profile shows them only to followers; "showStats: false" hides them
+    from others. Moderators see everything. photoRef only for the owner.
+    """
+    from auth_system import is_moderator
+    from block_system import is_blocked
+
+    db = _db()
+    own = user_id == target_id
+    if not own and not is_moderator(db, user_id):
+        if is_blocked(db, user_id, target_id):
+            raise HTTPException(status_code=403, detail="Profile unavailable")
+        target = db.users.find_one({"userId": target_id}, {"isBanned": 1})
+        if target and target.get("isBanned"):
+            raise HTTPException(status_code=403, detail="Profile unavailable")
+        privacy = db.user_privacy.find_one({"userId": target_id}) or {}
+        following = db.follows.count_documents({"followerId": user_id, "followedId": target_id}, limit=1) > 0
+        if (not privacy.get("profilePublic", False) and not following) or not privacy.get("showStats", True):
+            return {"challenges": [], "nextCursor": None}
+    try:
+        page = cs.list_completed(db, target_id, owner_view=own, cursor=cursor, limit=limit)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable(page)

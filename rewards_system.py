@@ -316,20 +316,11 @@ def get_user_profile(db, user_id: str) -> Dict:
     profile = db.user_profiles.find_one({"userId": user_id})
     
     if not profile:
-        # Calculate initial stats
-        total_tasks = db.tasks.count_documents({
-            "userId": user_id,
-            "isCompleted": True
-        })
-        
         streak_info = calculate_streak(db, user_id)
         
         profile = {
             "userId": user_id,
             "unlockedAchievements": [],
-            "totalPoints": 0,
-            "level": 1,
-            "totalTasksCompleted": total_tasks,
             "currentStreak": streak_info["currentStreak"],
             "longestStreak": streak_info["longestStreak"],
             "createdAt": datetime.utcnow(),

@@ -8,20 +8,17 @@ from typing import List, Dict, Optional
 from bson import ObjectId
 import re  # SECURITY: For escaping regex in search
 
+from points_ledger import level_for
+
 # ✅ SECURITY: Rate limiting for social actions
 from rate_limiter import check_user_rate, RateLimitExceeded
 
 # ======================== HELPER: Calculate Eco Score ========================
 
 def calculate_eco_score(db, user_id: str) -> int:
-    """
-    Calculate user's eco score based on:
-    - Total points from completed tasks (already aggregated)
-    - Achievement points
-    """
-    # Simply read the pre-aggregated totalPoints from profile
-    profile = db.user_profiles.find_one({"userId": user_id})
-    return profile.get("totalPoints", 0) if profile else 0
+    """v2: a user's points are the sum of their points-ledger entries (challenge completions only)."""
+    from points_ledger import total_points
+    return total_points(db, user_id)
 
 
 # ======================== USER MANUAL TASKS (Profile Display) ========================
@@ -335,11 +332,10 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
     # Get streak info
     streak_info = calculate_streak(db, user_id)
     
-    # Count completed tasks
-    total_tasks = db.tasks.count_documents({"userId": user_id, "isCompleted": True})
-    
-    # Calculate eco score
+    # v2: points from the ledger, completions from challenge instances
+    from challenge_system import count_completed, list_completed
     eco_score = calculate_eco_score(db, user_id)
+    challenges_completed = count_completed(db, user_id)
     
     # Get follower/following counts
     follower_count = db.follows.count_documents({"followedId": user_id})
@@ -369,7 +365,7 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
                 })
     
     # Calculate level (100 points per level)
-    level = max(1, eco_score // 100 + 1)
+    level = level_for(eco_score)
     
     # Get user preferences for country
     prefs = db.preferences.find_one({"userId": user_id})
@@ -396,10 +392,13 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
     # Compute privacy flags
     show_stats = privacy.get("showStats", True) or viewer_id == user_id
     
-    # Get weekly stats if permitted
-    weekly_stats = None
+    # First page of completed challenges (the rest: GET /users/{id}/completed-challenges)
+    completed_page = {"challenges": [], "nextCursor": None}
     if show_stats:
-        weekly_stats = get_user_weekly_stats(db, user_id)
+        completed_page = list_completed(db, user_id, owner_view=(viewer_id == user_id))
+        for entry in completed_page["challenges"]:
+            if isinstance(entry.get("completedAt"), datetime):
+                entry["completedAt"] = entry["completedAt"].replace(microsecond=0).isoformat() + "Z"
     
     # Created Tasks — ALWAYS visible (not controlled by any privacy toggle)
     manual_tasks = get_user_manual_tasks(db, user_id, viewer_id=viewer_id, limit=10) if viewer_id else []
@@ -412,59 +411,19 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
         "interests": (prefs.get("interests", []) if prefs else []) if (privacy.get("showInterests", True) or viewer_id == user_id) else [],
         "level": level,
         "totalPoints": eco_score if show_stats else 0,
-        "tasksCompleted": total_tasks if show_stats else 0,
+        "challengesCompleted": challenges_completed if show_stats else 0,
         "currentStreak": streak_info["currentStreak"] if show_stats else 0,
         "longestStreak": streak_info["longestStreak"] if show_stats else 0,
         "rank": None,  # Will be filled by ranking endpoint
         "achievements": achievements if (privacy.get("showAchievements", True) or viewer_id == user_id) else [],
-        "weeklyStats": weekly_stats,
+        "completedChallenges": completed_page["challenges"],
+        "completedChallengesNextCursor": completed_page["nextCursor"],
         "manualTasks": manual_tasks,  # User-created tasks for profile discovery
         "followerCount": follower_count,
         "followingCount": following_count,
         "isFollowing": is_following,
         "isPrivate": not privacy.get("profilePublic", True),
         "joinedAt": profile.get("createdAt").isoformat() if profile.get("createdAt") else None
-    }
-
-
-def get_user_weekly_stats(db, user_id: str) -> Dict:
-    """Get weekly stats for a user (simplified for profile)"""
-    today = date.today()
-    week_start = today - timedelta(days=today.weekday())
-    
-    daily_stats = []
-    total_completed = 0
-    total_points = 0
-
-    days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-
-    for i in range(7):
-        day = week_start + timedelta(days=i)
-        day_str = day.isoformat()
-
-        tasks = list(db.tasks.find({
-            "userId": user_id,
-            "date": day_str,
-            "isCompleted": True
-        }))
-
-        completed = len(tasks)
-        points = sum(t.get("earnedPoints", t.get("points", 0)) for t in tasks)
-
-        daily_stats.append({
-            "day": days[i],
-            "date": day_str,
-            "completed": completed,
-            "points": points
-        })
-
-        total_completed += completed
-        total_points += points
-
-    return {
-        "days": daily_stats,
-        "totalCompleted": total_completed,
-        "totalPoints": total_points
     }
 
 
@@ -590,79 +549,46 @@ def get_task_leaderboard(
 
 def get_global_ranking(db, limit: int = 50, viewer_id: Optional[str] = None) -> Dict:
     """
-    Get global leaderboard sorted by eco score
-    Returns top N users with rank, points, etc.
-    
-    Apple Guideline 1.2: Blocked users are filtered from the viewer's perspective.
+    Global leaderboard (v2): points from the points ledger, completions from
+    challenge instances. Every user with a profile is listed (0 points included).
+
+    Apple Guideline 1.2: blocked (either way) and banned users are filtered out,
+    and users who opted out of the leaderboard are left out.
     """
-    # Get blocked users list for filtering
+    from challenge_system import completed_counts_by_user
+    from points_ledger import totals_by_user
+    from rewards_system import calculate_streak
+
     blocked_users = get_blocked_users(db, viewer_id) if viewer_id else []
-    
-    # Get banned users list for filtering
-    banned_users = get_banned_user_ids(db)
-    excluded_users = set(blocked_users + banned_users)
-    
-    # Get all users with their eco scores
-    pipeline = [
-        {"$match": {"isCompleted": True}},
-        {"$group": {
-            "_id": "$userId",
-            "tasksCompleted": {"$count": {}}
-        }}
-    ]
-    
-    task_stats = {doc["_id"]: doc for doc in db.tasks.aggregate(pipeline)}
-    
-    # Get all user profiles and combine with task stats
-    profiles = list(db.user_profiles.find({}))
-    
+    excluded_users = set(blocked_users) | set(get_banned_user_ids(db))
+    excluded_users |= {d["userId"] for d in db.user_privacy.find({"appearInLeaderboard": False}, {"userId": 1})
+                       if d.get("userId")}
+
+    totals = totals_by_user(db)
+    completed = completed_counts_by_user(db)
+
     rankings = []
-    for profile in profiles:
+    for profile in db.user_profiles.find({}, {"userId": 1, "displayName": 1}):
         user_id = profile.get("userId")
-        if not user_id:
+        if not user_id or user_id in excluded_users:
             continue
-        
-        # Apple Guideline 1.2: Skip blocked & banned users
-        if user_id in excluded_users:
-            continue
-        
-        # Check if user wants to appear in leaderboard
-        privacy = db.user_privacy.find_one({"userId": user_id}) or {}
-        if not privacy.get("appearInLeaderboard", True):
-            continue
-        
-        # Use profile totalPoints directly since it's already aggregated
-        eco_score = profile.get("totalPoints", 0)
-        
-        from rewards_system import calculate_streak
-        streak_info = calculate_streak(db, user_id)
-        
-        level = max(1, eco_score // 100 + 1)
-        
-        user_task_info = task_stats.get(user_id, {})
-        tasks_completed = user_task_info.get("tasksCompleted", 0)
-        
+        points = totals.get(user_id, 0)
         rankings.append({
             "userId": user_id,
             "displayName": profile.get("displayName"),
-            "points": eco_score,
-            "tasksCompleted": tasks_completed,
-            "streak": streak_info["currentStreak"],
-            "level": level
+            "points": points,
+            "challengesCompleted": completed.get(user_id, 0),
+            "streak": calculate_streak(db, user_id)["currentStreak"],
+            "level": level_for(points),
         })
-    
-    # Sort by points descending
+
     rankings.sort(key=lambda x: x["points"], reverse=True)
-    
-    # Assign ranks
     for i, entry in enumerate(rankings):
         entry["rank"] = i + 1
-    
-    total_users = len(rankings)
-    
+
     return {
         "rankings": rankings[:limit],
-        "totalUsers": total_users,
+        "totalUsers": len(rankings),
         "lastUpdated": datetime.utcnow().isoformat()
     }
 
@@ -865,7 +791,7 @@ def get_followers(db, user_id: str, page: int = 1, limit: int = 20, viewer_id: O
         from rewards_system import calculate_streak
         streak_info = calculate_streak(db, follower_id)
         eco_score = calculate_eco_score(db, follower_id)
-        level = max(1, eco_score // 100 + 1)
+        level = level_for(eco_score)
         
         users.append({
             "userId": follower_id,
@@ -917,7 +843,7 @@ def get_following(db, user_id: str, page: int = 1, limit: int = 20, viewer_id: O
         from rewards_system import calculate_streak
         streak_info = calculate_streak(db, followed_id)
         eco_score = calculate_eco_score(db, followed_id)
-        level = max(1, eco_score // 100 + 1)
+        level = level_for(eco_score)
         
         users.append({
             "userId": followed_id,
@@ -990,7 +916,7 @@ def ensure_social_indexes(db):
     db.user_privacy.create_index([("userId", 1)], unique=True)
     
     # User profiles index for ranking and search
-    db.user_profiles.create_index([("totalPoints", -1)])
+    # v2: no totalPoints index: points live in the points ledger
     db.user_profiles.create_index([("displayName", 1)])
     
     # Reports indexes (Apple Guideline 1.2 Compliance)
@@ -1063,7 +989,7 @@ def search_users(db, query: str, limit: int = 20, exclude_user_id: Optional[str]
             from rewards_system import calculate_streak
             streak_info = calculate_streak(db, user_id)
             eco_score = calculate_eco_score(db, user_id)
-            level = max(1, eco_score // 100 + 1)
+            level = level_for(eco_score)
             
             users.append({
                 "userId": user_id,
