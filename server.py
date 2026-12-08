@@ -3230,15 +3230,39 @@ from fastapi import Request
 # Get authorized Telegram chat ID from environment
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
+# Telegram sends the `secret_token` given to setWebhook in this header.
+TELEGRAM_SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
+
+
+def _telegram_secret_is_valid(received: Optional[str]) -> bool:
+    """
+    Constant-time check of the webhook secret against TELEGRAM_WEBHOOK_SECRET.
+    Fails closed: with the variable unset or empty, nothing is accepted.
+    The variable is read per request (not cached at import).
+    """
+    expected = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+    if not expected or not received:
+        return False
+    import hmac
+    return hmac.compare_digest(received.encode("utf-8"), expected.encode("utf-8"))
+
 
 @app.post("/api/telegram/webhook")
 async def telegram_webhook(request: Request):
     """
     Handle Telegram callback queries for moderation actions.
-    
-    Security: Only processes requests from the authorized TELEGRAM_CHAT_ID.
+
+    Security (two layers):
+      1. The X-Telegram-Bot-Api-Secret-Token header must match
+         TELEGRAM_WEBHOOK_SECRET (constant-time; rejected when unset).
+      2. The callback's from.id must be the authorized TELEGRAM_CHAT_ID.
     This endpoint handles "Ban User" button presses from UGC report notifications.
     """
+    # Layer 1: checked before the body is parsed, outside the try below.
+    if not _telegram_secret_is_valid(request.headers.get(TELEGRAM_SECRET_HEADER)):
+        print("⚠️ Telegram webhook rejected: missing or wrong secret token")
+        raise HTTPException(status_code=403, detail="Forbidden")
+
     try:
         data = await request.json()
         
@@ -3248,7 +3272,7 @@ async def telegram_webhook(request: Request):
             # Not a callback query - just acknowledge
             return {"ok": True}
         
-        # ✅ SECURITY: Verify sender is authorized
+        # ✅ SECURITY layer 2: Verify sender is authorized
         from_id = str(callback_query.get("from", {}).get("id", ""))
         
         if not TELEGRAM_CHAT_ID or from_id != TELEGRAM_CHAT_ID:
