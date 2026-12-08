@@ -3466,14 +3466,52 @@ async def apple_app_site_association():
 # ======================== USER PROFILE UNIVERSAL LINK ========================
 # Telegram requires HTTPS URLs - iOS intercepts this via Universal Links
 
+def _html_page_headers(script_nonce: Optional[str] = None) -> dict:
+    """
+    Security headers for the public HTML pages (/user/{id}, /share/{id}).
+    Nothing loads from anywhere; inline <style> is allowed. A page with an
+    inline script passes a per-response nonce: only that script may run.
+    """
+    script_src = f"; script-src 'nonce-{script_nonce}'" if script_nonce else ""
+    return {
+        "Content-Security-Policy": (
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+            "form-action 'none'; frame-ancestors 'none'" + script_src
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    }
+
+
+def _json_for_html(value) -> str:
+    """JSON that is safe inside an HTML <script> element: <, > and & are \\u-escaped."""
+    import json
+    return (json.dumps(value)
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
 @app.get("/user/{user_id}", response_class=HTMLResponse)
 def user_profile_redirect(user_id: str):
     """
     Universal Link endpoint for user profiles.
-    
+
     iOS: Universal Links intercept this → opens ProfileView(userId:)
     Browser: Shows HTML fallback with deep link button
+
+    Security: user_id comes straight from the URL. It is URL-encoded into the
+    deep link, HTML-escaped for the href, and handed to the redirect script as
+    JSON data (never interpolated into script code). A per-response CSP nonce
+    is the only way any script runs on this page.
     """
+    import secrets
+    from html import escape as _esc
+    from urllib.parse import quote as _url_quote
+
+    deep_link = f"greenhabit://user?id={_url_quote(str(user_id), safe='')}"
+    href = _esc(deep_link, quote=True)
+    link_json = _json_for_html({"deepLink": deep_link})
+    nonce = secrets.token_urlsafe(16)
+
     html_content = f"""
     <!DOCTYPE html>
     <html lang="en">
@@ -3518,27 +3556,22 @@ def user_profile_redirect(user_id: str):
         <div class="logo">🌿</div>
         <h1>Opening GreenHabit...</h1>
         <p>If the app doesn't open, tap the button below.</p>
-        <a id="openBtn" href="greenhabit://user?id={user_id}" class="btn">Open in App</a>
-        <script>
+        <a id="openBtn" href="{href}" class="btn">Open in App</a>
+        <script type="application/json" id="gh-link">{link_json}</script>
+        <script nonce="{nonce}">
             // Attempt custom scheme redirect via JS (meta-refresh is blocked by iOS Safari)
             setTimeout(function() {{
-                window.location.href = "greenhabit://user?id={user_id}";
+                var data = JSON.parse(document.getElementById("gh-link").textContent);
+                window.location.href = data.deepLink;
             }}, 300);
         </script>
     </body>
     </html>
     """
-    return HTMLResponse(content=html_content)
+    return HTMLResponse(content=html_content, headers=_html_page_headers(script_nonce=nonce))
 
 # The share page has no scripts, images or fonts: only inline <style> is allowed.
-_SHARE_PAGE_HEADERS = {
-    "Content-Security-Policy": (
-        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
-        "form-action 'none'; frame-ancestors 'none'"
-    ),
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-}
+_SHARE_PAGE_HEADERS = _html_page_headers()
 
 
 @app.get("/share/{share_id}", response_class=HTMLResponse)
