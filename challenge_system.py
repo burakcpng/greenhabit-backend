@@ -977,6 +977,27 @@ def suggest_challenges(db, user_id: str, *, category: Optional[str] = None, limi
     return [public_challenge(d) for d in picked]
 
 
+# ======================== MODERATION ========================
+
+def report_snapshot(db, challenge_id: str) -> Optional[Dict]:
+    """
+    What a report about a challenge stores, taken from the database (never from
+    the client): the text as it was when reported, its scope and its owner.
+    """
+    doc = db.challenges.find_one({"id": challenge_id})
+    if not doc:
+        return None
+    return {
+        "challengeId": doc["id"],
+        "title": doc.get("title", ""),
+        "description": doc.get("description", ""),
+        "scope": doc.get("scope"),
+        "teamId": doc.get("teamId"),
+        "creatorId": doc.get("creatorId"),
+        "hidden": bool(doc.get("hidden")),
+    }
+
+
 # ======================== COMPLETED CHALLENGES (profiles, ranking, export, calendar) ========================
 
 def all_hidden_challenge_ids(db) -> List[str]:

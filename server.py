@@ -1581,6 +1581,17 @@ def _perform_full_deletion(user_id: str):
         habits_result = db.habits.delete_many({"userId": user_id})
         print(f"   1b. Deleted {habits_result.deleted_count} habits")
 
+        # v2 challenges: the user's list, points and own challenges go. Other
+        # users keep their copies and earned points; the link to this creator
+        # is cleared on their instances and ledger entries.
+        instances_result = db.user_challenges.delete_many({"userId": user_id})
+        ledger_result = db.points_ledger.delete_many({"userId": user_id})
+        own_challenges_result = db.challenges.delete_many({"scope": "user", "creatorId": user_id})
+        db.user_challenges.update_many({"sourceCreatorId": user_id}, {"$set": {"sourceCreatorId": None}})
+        db.points_ledger.update_many({"refs.sourceCreatorId": user_id}, {"$set": {"refs.sourceCreatorId": None}})
+        print(f"   1c. Deleted {instances_result.deleted_count} challenge instances, "
+              f"{ledger_result.deleted_count} ledger entries, {own_challenges_result.deleted_count} own challenges")
+
         prefs_result = db.preferences.delete_many({"userId": user_id})
         print(f"   2. Deleted {prefs_result.deleted_count} preferences")
         
@@ -2185,9 +2196,10 @@ def update_privacy_endpoint(
 # Apple Guideline 1.2 Compliance: User-generated content moderation
 
 class ReportUserPayload(BaseModel):
-    reportedUserId: str
-    contentType: str = Field(..., description="bio, name, post, profile")
+    reportedUserId: Optional[str] = None   # optional when challengeId is given
+    contentType: str = Field("profile", description="bio, name, post, profile, task, challenge")
     reason: str = Field(..., description="harassment, spam, inappropriate_content")
+    challengeId: Optional[str] = None      # v2: report a challenge (snapshot taken server-side)
 
 class BlockUserPayload(BaseModel):
     blockedUserId: str
@@ -2206,20 +2218,40 @@ async def report_user_endpoint(
         check_rate_limit(user_id, "report")
         
         db = get_db()
-        
+
+        reported_user_id = payload.reportedUserId
+        content_type = payload.contentType
+        snapshot = None
+        if payload.challengeId:
+            # v2: the snapshot comes from the database, never from the client.
+            # Looked up in the threadpool: this endpoint is async.
+            from starlette.concurrency import run_in_threadpool
+            from challenge_system import report_snapshot
+            snapshot = await run_in_threadpool(report_snapshot, db, payload.challengeId)
+            if snapshot is None:
+                raise HTTPException(status_code=404, detail="Challenge not found")
+            content_type = "challenge"
+            # A user challenge reports its creator; catalog/team ones have no user.
+            reported_user_id = snapshot["creatorId"] if snapshot["scope"] == "user" else None
+        elif not reported_user_id:
+            raise HTTPException(status_code=422, detail="reportedUserId or challengeId is required")
+
         # Prevent self-reporting
-        if payload.reportedUserId == user_id:
+        if reported_user_id == user_id:
             raise HTTPException(status_code=400, detail="Cannot report yourself")
-        
+
         # Create report document
         report_doc = {
             "reporterId": user_id,
-            "reportedUserId": payload.reportedUserId,
-            "contentType": payload.contentType,
+            "reportedUserId": reported_user_id,
+            "contentType": content_type,
             "reason": payload.reason,
             "status": "pending",
             "createdAt": datetime.utcnow()
         }
+        if snapshot:
+            report_doc["challengeId"] = snapshot["challengeId"]
+            report_doc["challengeSnapshot"] = snapshot
         
         result = db.reports.insert_one(report_doc)
         report_id = str(result.inserted_id)
@@ -2229,10 +2261,11 @@ async def report_user_endpoint(
             from telegram_notifications import send_ugc_report_notification
             await send_ugc_report_notification(
                 reporter_id=user_id,
-                reported_user_id=payload.reportedUserId,
-                content_type=payload.contentType,
+                reported_user_id=reported_user_id,
+                content_type=content_type,
                 reason=payload.reason,
-                report_id=report_id
+                report_id=report_id,
+                challenge=snapshot,
             )
         except Exception as telegram_error:
             print(f"⚠️ Telegram notification failed (non-blocking): {telegram_error}")
