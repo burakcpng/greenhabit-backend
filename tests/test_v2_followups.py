@@ -323,9 +323,15 @@ class TestOldShareLinks:
         if stored != shown:
             assert f"+{stored} Points" not in html
 
-    def test_page_for_missing_link_shows_no_points(self, anonymous):
-        html = anonymous.get("/share/NOPE00").text
-        assert "+0 Points" in html
+    @pytest.mark.parametrize("share_id", ["NOPE00", "%3Cscript%3Ealert(1)%3C%5Cscript%3E"])
+    def test_page_for_unknown_link_is_a_404_page(self, anonymous, share_id):
+        response = anonymous.get(f"/share/{share_id}")
+        assert response.status_code == 404
+        assert response.headers["content-type"].startswith("text/html")
+        assert "This link doesn't exist" in response.text
+        assert "Points" not in response.text and "<script" not in response.text
+        assert "default-src 'none'" in response.headers["content-security-policy"]
+        assert response.headers["x-content-type-options"] == "nosniff"
 
     def test_reading_does_not_rewrite_the_stored_document(self, db, client, old_link):
         share_id = old_link(1000)

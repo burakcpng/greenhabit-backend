@@ -3630,6 +3630,33 @@ def user_profile_redirect(user_id: str):
 # The share page has no scripts, images or fonts: only inline <style> is allowed.
 _SHARE_PAGE_HEADERS = _html_page_headers()
 
+# Static: contains no value from the URL or the database.
+_SHARE_NOT_FOUND_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex">
+    <title>Link not found • GreenHabit</title>
+    <style>
+        body { margin: 0; padding: 40px 20px; min-height: 100vh; display: flex; flex-direction: column;
+               align-items: center; justify-content: center; text-align: center;
+               background: #0b1c2d; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+        p { color: rgba(255,255,255,0.6); }
+    </style>
+</head>
+<body>
+    <div style="font-size: 64px">🌿</div>
+    <h1>This link doesn't exist</h1>
+    <p>It may have been mistyped or removed.</p>
+</body>
+</html>
+"""
+
+
+def _share_not_found_page() -> HTMLResponse:
+    return HTMLResponse(content=_SHARE_NOT_FOUND_HTML, status_code=404, headers=_SHARE_PAGE_HEADERS)
+
 
 @app.get("/share/{share_id}", response_class=HTMLResponse)
 def share_landing_page(share_id: str):
@@ -3637,17 +3664,19 @@ def share_landing_page(share_id: str):
     try:
         db = get_db()
         task = db.shared_tasks.find_one({"shareId": share_id})
-        
+        if not task:
+            return _share_not_found_page()
+
         # v2 step 1 security: every value below ends up in HTML, so each one is
         # escaped here (database values AND the share_id path segment). The
         # template itself only interpolates these escaped variables.
         from html import escape as _esc
         from urllib.parse import quote as _url_quote
 
-        raw_title = task.get('title', 'Task') if task else "Task"
+        raw_title = task.get('title', 'Task')
         # Old share links may hold pre-v2 points (up to 1000): clamp on read.
-        raw_points = clamp_points(task.get('points')) if task else 0
-        raw_details = task.get('details', 'Join me on GreenHabit!') if task else ""
+        raw_points = clamp_points(task.get('points'))
+        raw_details = task.get('details', 'Join me on GreenHabit!')
         safe_share_id = _url_quote(str(share_id), safe="")
 
         title = _esc(str(raw_title), quote=True)
@@ -3799,4 +3828,4 @@ def share_landing_page(share_id: str):
         """
         return HTMLResponse(content=html_content, headers=_SHARE_PAGE_HEADERS)
     except Exception:
-        return HTMLResponse(content="<h1>Task not found</h1>", status_code=404, headers=_SHARE_PAGE_HEADERS)
+        return _share_not_found_page()

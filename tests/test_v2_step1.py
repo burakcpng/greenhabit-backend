@@ -361,8 +361,11 @@ class TestShareLinks:
         assert "<b onmouseover" not in html
         assert "carbon" not in html.lower()
 
-    def test_page_escapes_the_share_id_from_the_url(self, client):
-        # No "/" in the payload, so the route matches and the page really renders.
+    def test_page_escapes_the_share_id_from_the_url(self, db, client):
+        # A link stored under a crafted id, so the full page renders (unknown ids get
+        # the static 404 page). No "/" in the payload, so the route matches.
+        db.shared_tasks.insert_one({"shareId": '"><svg onload=alert(3)>', "title": "t",
+                                    "details": "", "points": 3})
         response = client.get("/share/%22%3E%3Csvg%20onload%3Dalert(3)%3E")
         assert response.status_code == 200
         assert "<svg" not in response.text
