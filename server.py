@@ -3549,6 +3549,10 @@ def get_ban_status(user_id: str = Depends(get_current_user)):
 
 app.include_router(api)
 
+# v2 challenges (plain-def routes in challenge_routes.py)
+from challenge_routes import router as challenge_router
+app.include_router(challenge_router)
+
 
 
 # ======================== WEB/DEEP LINK ROUTES ========================

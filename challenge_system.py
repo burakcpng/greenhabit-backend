@@ -14,7 +14,7 @@ This module holds the shared rules: the fixed category list, field limits and
 validation (used by tasks, habits and shares too), and seed-file validation.
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 # ======================== CATEGORIES ========================
 
@@ -141,9 +141,11 @@ def clean_text(value: Optional[str]) -> str:
 #
 # user_challenges (a challenge in a user's list = "instance")
 #   id, userId, challengeId, cycle (0; reserved for repeatable challenges),
-#   sourceScope, sourceTeamId, sourceCreatorId, title/description/category/points
-#   (copied when added, frozen), status ("active"|"completed"), addedAt,
-#   plannedDate, time, reminderOffsets, habitId, habitLinkedAt, targetCount,
+#   sourceScope, sourceTeamId, sourceCreatorId, title/description/category
+#   (copied when added, frozen), sourcePoints (the challenge's points then),
+#   points (what completing it pays this user: 0 for their own challenge,
+#   capped for other users' ones), status ("active"|"completed"), addedAt,
+#   plannedDate, time, reminderOffsets, habitId, habitLinkedDate, targetCount,
 #   completedAt, completionLocalDate, timezoneIdentifier, photoRef,
 #   pointsAwarded, updatedAt
 
@@ -288,3 +290,426 @@ def format_seed_report(report: Dict, applied: bool) -> str:
         lines.append(f"  WARNING: {len(report['missingFromFile'])} key(s) are in the database but not in the "
                      f"file and were NOT deleted: {', '.join(report['missingFromFile'])}")
     return "\n".join(lines)
+
+
+# ======================== ERRORS ========================
+
+class ChallengeError(Exception):
+    """Carries the HTTP status the endpoint should return (like habit_system.HabitError)."""
+
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+# ======================== POINTS RULES ========================
+
+# Another user's challenge pays at most this much (anti-farming, until creator
+# rewards exist). Catalog and team challenges pay their own points.
+USER_CHALLENGE_POINTS_CAP = 3
+
+
+def earnable_points(challenge: Dict, user_id: str) -> int:
+    """What completing this challenge will award `user_id` (frozen into the instance)."""
+    points = int(challenge.get("points") or 0)
+    if challenge.get("scope") == "user":
+        if challenge.get("creatorId") == user_id:
+            return 0                                   # your own challenge
+        return min(points, USER_CHALLENGE_POINTS_CAP)
+    return points
+
+
+# ======================== VISIBILITY ========================
+
+def user_team_id(db, user_id: str) -> Optional[str]:
+    """The one team a user belongs to (one team per user), or None."""
+    membership = db.team_members.find_one({"userId": user_id}, {"teamId": 1})
+    return membership["teamId"] if membership else None
+
+
+class _Viewer:
+    """Per-request cache of what a viewer is allowed to see."""
+
+    def __init__(self, db, user_id: str):
+        from block_system import get_all_blocked_ids
+        self.db = db
+        self.user_id = user_id
+        self.team_id = user_team_id(db, user_id)
+        self.blocked = set(get_all_blocked_ids(db, user_id))
+        self._creator_ok: Dict[str, bool] = {}
+
+    def can_see_creator(self, creator_id: Optional[str]) -> bool:
+        """Created-tasks rules: not blocked either way, not banned, public profile or followed."""
+        if not creator_id:
+            return False
+        if creator_id == self.user_id:
+            return True
+        if creator_id not in self._creator_ok:
+            ok = creator_id not in self.blocked
+            if ok:
+                user = self.db.users.find_one({"userId": creator_id}, {"isBanned": 1})
+                ok = not (user and user.get("isBanned"))
+            if ok:
+                privacy = self.db.user_privacy.find_one({"userId": creator_id}) or {}
+                ok = bool(privacy.get("profilePublic", False)) or self.db.follows.count_documents(
+                    {"followerId": self.user_id, "followedId": creator_id}, limit=1) > 0
+            self._creator_ok[creator_id] = ok
+        return self._creator_ok[creator_id]
+
+    def can_see(self, challenge: Optional[Dict]) -> bool:
+        if not challenge or challenge.get("hidden"):
+            return False
+        scope = challenge.get("scope")
+        if scope == "global":
+            return True
+        if scope == "team":
+            return bool(self.team_id) and challenge.get("teamId") == self.team_id
+        if scope == "user":
+            return self.can_see_creator(challenge.get("creatorId"))
+        return False
+
+
+def public_challenge(doc: Dict, *, is_added: bool = False, admin: bool = False) -> Dict:
+    """Client view of a challenge. seedKey is internal and never returned."""
+    out = {
+        "id": doc["id"],
+        "title": doc.get("title", ""),
+        "description": doc.get("description", ""),
+        "points": doc.get("points", 0),
+        "category": doc.get("category", DEFAULT_CATEGORY),
+        "scope": doc.get("scope"),
+        "repeatable": bool(doc.get("repeatable", False)),
+        "isAdded": is_added,
+        "createdAt": doc.get("createdAt"),
+    }
+    if doc.get("scope") == "team":
+        out["teamId"] = doc.get("teamId")
+        out["sortOrder"] = doc.get("sortOrder", 0)
+    if doc.get("scope") == "user":
+        out["creatorId"] = doc.get("creatorId")
+    if admin:
+        out.update({"hidden": bool(doc.get("hidden")), "createdBy": doc.get("createdBy"),
+                    "updatedBy": doc.get("updatedBy"), "updatedAt": doc.get("updatedAt")})
+    return out
+
+
+def added_challenge_ids(db, user_id: str, challenge_ids: Iterable) -> set:
+    ids = list(challenge_ids)
+    if not ids:
+        return set()
+    return {d["challengeId"] for d in db.user_challenges.find(
+        {"userId": user_id, "challengeId": {"$in": ids}}, {"challengeId": 1})}
+
+
+LIST_SCOPES = ("all", "global", "team", "user")
+USER_SCOPE_LIST_LIMIT = 200
+
+
+def list_challenges(db, user_id: str, *, category: Optional[str] = None, scope: str = "all") -> List[Dict]:
+    """
+    Challenges the user can see, never hidden ones.
+      global : the catalog (file order)
+      team   : the user's team list (admin order)
+      user   : the user's own challenges + other users' visible ones (newest first)
+      all    : global + team
+    """
+    if scope not in LIST_SCOPES:
+        raise ChallengeError(422, f"Invalid scope '{scope}'. Allowed: {list(LIST_SCOPES)}")
+    if category is not None and not is_valid_category(category):
+        raise ChallengeError(422, f"Invalid category '{category}'. Allowed: {sorted(CATEGORY_KEYS)}")
+    viewer = _Viewer(db, user_id)
+    base = {"hidden": {"$ne": True}}
+    if category:
+        base["category"] = category
+
+    docs: List[Dict] = []
+    if scope in ("all", "global"):
+        docs += list(db.challenges.find({**base, "scope": "global"}).sort("sortOrder", 1))
+    if scope in ("all", "team") and viewer.team_id:
+        docs += list(db.challenges.find({**base, "scope": "team", "teamId": viewer.team_id}).sort("sortOrder", 1))
+    if scope == "user":
+        candidates = db.challenges.find({**base, "scope": "user"}).sort("createdAt", -1).limit(USER_SCOPE_LIST_LIMIT)
+        docs += [d for d in candidates if viewer.can_see(d)]
+
+    added = added_challenge_ids(db, user_id, [d["id"] for d in docs])
+    return [public_challenge(d, is_added=d["id"] in added) for d in docs]
+
+
+# ======================== INSTANCES: ADD ========================
+
+def _new_instance(challenge: Dict, user_id: str, now) -> Dict:
+    import uuid
+    return {
+        "id": str(uuid.uuid4()),
+        "userId": user_id,
+        "challengeId": challenge["id"],
+        "cycle": 0,
+        "sourceScope": challenge.get("scope"),
+        "sourceTeamId": challenge.get("teamId") if challenge.get("scope") == "team" else None,
+        "sourceCreatorId": challenge.get("creatorId") if challenge.get("scope") == "user" else None,
+        "title": challenge.get("title", ""),
+        "description": challenge.get("description", ""),
+        "category": challenge.get("category", DEFAULT_CATEGORY),
+        "sourcePoints": int(challenge.get("points") or 0),
+        "points": earnable_points(challenge, user_id),
+        "status": "active",
+        "addedAt": now,
+        "plannedDate": None,
+        "time": None,
+        "reminderOffsets": [],
+        "habitId": None,
+        "habitLinkedDate": None,
+        "targetCount": None,
+        "completedAt": None,
+        "completionLocalDate": None,
+        "timezoneIdentifier": None,
+        "photoRef": None,
+        "pointsAwarded": None,
+        "updatedAt": now,
+    }
+
+
+def add_to_list(db, user_id: str, challenge_id: str, *, viewer: Optional["_Viewer"] = None) -> Tuple[Dict, bool]:
+    """
+    Add a challenge to the user's list. Every copied field comes from the stored
+    challenge; nothing from the client. Idempotent: returns (instance, created).
+    Unknown, hidden or not-visible challenges are all 404 (nothing leaks).
+    """
+    from datetime import datetime
+    from pymongo.errors import DuplicateKeyError
+
+    challenge = db.challenges.find_one({"id": challenge_id})
+    viewer = viewer or _Viewer(db, user_id)
+    if not viewer.can_see(challenge):
+        raise ChallengeError(404, "Challenge not found")
+
+    existing = db.user_challenges.find_one({"userId": user_id, "challengeId": challenge_id, "cycle": 0})
+    if existing:
+        return existing, False
+    instance = _new_instance(challenge, user_id, datetime.utcnow())
+    try:
+        db.user_challenges.insert_one(instance)
+        return instance, True
+    except DuplicateKeyError:                      # a concurrent add won
+        return db.user_challenges.find_one({"userId": user_id, "challengeId": challenge_id, "cycle": 0}), False
+
+
+# ======================== USER-CREATED CHALLENGES ========================
+
+def validate_challenge_fields(title, description, category, points, *, partial: bool = False) -> Dict:
+    """Shared rules for user and team challenges. Returns cleaned values; raises ChallengeError(422)."""
+    from utils.text_safety import ProfanityFilter
+    cleaned = {}
+    for field, value, limit in (("title", title, TITLE_MAX), ("description", description, DESCRIPTION_MAX)):
+        if value is None and partial:
+            continue
+        text = clean_text(value)
+        if not text:
+            raise ChallengeError(422, f"'{field}' must not be empty")
+        if len(text) > limit:
+            raise ChallengeError(422, f"'{field}' must be at most {limit} characters")
+        try:
+            ProfanityFilter.validate_content(text, "Challenge " + field.capitalize())
+        except ValueError as e:
+            raise ChallengeError(422, str(e))
+        cleaned[field] = text
+    if category is not None or not partial:
+        if not is_valid_category(category):
+            raise ChallengeError(422, f"Invalid category '{category}'. Allowed: {sorted(CATEGORY_KEYS)}")
+        cleaned["category"] = category
+    if points is not None or not partial:
+        if not is_valid_points(points):
+            raise ChallengeError(422, f"'points' must be an integer {MIN_POINTS}-{MAX_POINTS}")
+        cleaned["points"] = points
+    return cleaned
+
+
+def create_user_challenge(db, user_id: str, *, title, description, category, points,
+                          template_id: Optional[str] = None) -> Tuple[Dict, Dict]:
+    """
+    Create a challenge owned by the user (scope "user") and add it to their list.
+    Starting from a template only records templateId: the result is always the
+    user's own challenge, so completing it earns 0 points.
+    Returns (challenge, instance).
+    """
+    import uuid
+    from datetime import datetime
+
+    values = validate_challenge_fields(title, description, category, points)
+    viewer = _Viewer(db, user_id)
+    if template_id is not None:
+        if not viewer.can_see(db.challenges.find_one({"id": template_id})):
+            raise ChallengeError(404, "Template challenge not found")
+    now = datetime.utcnow()
+    challenge = {
+        "id": str(uuid.uuid4()), **values, "scope": "user", "teamId": None, "creatorId": user_id,
+        "templateId": template_id, "repeatable": False, "hidden": False,
+        "createdAt": now, "updatedAt": now,
+    }
+    db.challenges.insert_one(challenge)
+    instance, _ = add_to_list(db, user_id, challenge["id"], viewer=viewer)
+    return challenge, instance
+
+
+# ======================== INSTANCES: LIST, PLAN, DELETE ========================
+
+INSTANCE_STATUSES = ("active", "completed", "all")
+MAX_TARGET_COUNT = 1000
+
+
+def hidden_challenge_ids(db, challenge_ids: Iterable) -> set:
+    ids = list(set(challenge_ids))
+    if not ids:
+        return set()
+    return {d["id"] for d in db.challenges.find({"id": {"$in": ids}, "hidden": True}, {"id": 1})}
+
+
+def habit_progress(db, user_id: str, instance: Dict) -> Optional[int]:
+    """Completed occurrences of the linked habit since it was linked (display only)."""
+    habit_id = instance.get("habitId")
+    if not habit_id:
+        return None
+    query = {
+        "userId": user_id,
+        "isCompleted": True,
+        "$or": [{"habitId": habit_id}, {"originHabitId": habit_id}],   # rescheduled days count too
+    }
+    if instance.get("habitLinkedDate"):
+        query["date"] = {"$gte": instance["habitLinkedDate"]}
+    count = db.tasks.count_documents(query)
+    target = instance.get("targetCount")
+    return min(count, target) if target else count
+
+
+def public_instance(db, instance: Dict, *, owner_view: bool = True) -> Dict:
+    out = {
+        "id": instance["id"],
+        "challengeId": instance["challengeId"],
+        "sourceScope": instance.get("sourceScope"),
+        "sourceTeamId": instance.get("sourceTeamId"),
+        "sourceCreatorId": instance.get("sourceCreatorId"),
+        "title": instance.get("title", ""),
+        "description": instance.get("description", ""),
+        "category": instance.get("category", DEFAULT_CATEGORY),
+        "points": instance.get("points", 0),
+        "status": instance.get("status"),
+        "addedAt": instance.get("addedAt"),
+        "completedAt": instance.get("completedAt"),
+        "pointsAwarded": instance.get("pointsAwarded"),
+    }
+    if owner_view:
+        out.update({
+            "plannedDate": instance.get("plannedDate"),
+            "time": instance.get("time"),
+            "reminderOffsets": instance.get("reminderOffsets") or [],
+            "habitId": instance.get("habitId"),
+            "targetCount": instance.get("targetCount"),
+            "progress": habit_progress(db, instance["userId"], instance),
+            "completionLocalDate": instance.get("completionLocalDate"),
+            "photoRef": instance.get("photoRef"),        # device-only, owner only
+        })
+    return out
+
+
+def list_instances(db, user_id: str, *, status: str = "all", date: Optional[str] = None) -> List[Dict]:
+    if status not in INSTANCE_STATUSES:
+        raise ChallengeError(422, f"Invalid status '{status}'. Allowed: {list(INSTANCE_STATUSES)}")
+    query = {"userId": user_id}
+    if status != "all":
+        query["status"] = status
+    if date is not None:
+        from habit_system import parse_date, HabitError
+        try:
+            query["plannedDate"] = parse_date(date).isoformat()
+        except HabitError as e:
+            raise ChallengeError(e.status_code, e.detail)
+    instances = list(db.user_challenges.find(query))
+    hidden = hidden_challenge_ids(db, [i["challengeId"] for i in instances])
+    instances = [i for i in instances if i["challengeId"] not in hidden]
+    active = sorted([i for i in instances if i["status"] == "active"],
+                    key=lambda i: (i.get("plannedDate") or "9999-99-99", i.get("time") or "99:99", i["addedAt"]))
+    done = sorted([i for i in instances if i["status"] == "completed"],
+                  key=lambda i: i.get("completedAt"), reverse=True)
+    return [public_instance(db, i) for i in active + done]
+
+
+def _owned_instance(db, user_id: str, instance_id: str) -> Dict:
+    instance = db.user_challenges.find_one({"id": instance_id, "userId": user_id})
+    if not instance or instance["challengeId"] in hidden_challenge_ids(db, [instance["challengeId"]]):
+        raise ChallengeError(404, "Challenge not found in your list")
+    return instance
+
+
+def update_instance(db, user_id: str, instance_id: str, changes: Dict, tz_id: Optional[str] = None) -> Dict:
+    """
+    Plan an active instance: plannedDate, time, reminderOffsets (same rules as
+    tasks: reminders need a time), habitId (link/unlink one of the user's active
+    habits) and targetCount. Only fields present in `changes` are touched;
+    null clears. A time needs a planned date.
+    """
+    from datetime import datetime
+    from habit_system import HabitError, normalize_reminder_offsets, parse_date, today_for, validate_time
+
+    instance = _owned_instance(db, user_id, instance_id)
+    if instance["status"] != "active":
+        raise ChallengeError(409, "Completed challenges can't be changed")
+    if not changes:
+        raise ChallengeError(400, "No fields to update")
+
+    update: Dict = {}
+    try:
+        if "plannedDate" in changes:
+            update["plannedDate"] = parse_date(changes["plannedDate"], "plannedDate").isoformat() \
+                if changes["plannedDate"] is not None else None
+        planned = update.get("plannedDate", instance.get("plannedDate"))
+
+        new_time = instance.get("time")
+        if "time" in changes:
+            new_time = validate_time(changes["time"])
+            update["time"] = new_time
+        if new_time is not None and planned is None:
+            raise ChallengeError(422, "A time needs a planned date")
+
+        if changes.get("reminderOffsets") is not None:
+            update["reminderOffsets"] = normalize_reminder_offsets(changes["reminderOffsets"], new_time)
+        elif "time" in changes and new_time is None:
+            update["reminderOffsets"] = []        # clearing the time clears its reminders
+        elif "time" in changes:
+            update["reminderOffsets"] = normalize_reminder_offsets(instance.get("reminderOffsets") or [], new_time)
+    except HabitError as e:
+        raise ChallengeError(e.status_code, e.detail)
+
+    if "habitId" in changes:
+        habit_id = changes["habitId"]
+        if habit_id is None:
+            update.update({"habitId": None, "habitLinkedDate": None})
+        else:
+            habit = db.habits.find_one({"id": habit_id, "userId": user_id, "active": True})
+            if not habit:
+                raise ChallengeError(404, "Habit not found")
+            if habit_id != instance.get("habitId"):
+                update.update({"habitId": habit_id, "habitLinkedDate": today_for(tz_id).isoformat()})
+
+    if "targetCount" in changes:
+        target = changes["targetCount"]
+        if target is not None and (not isinstance(target, int) or isinstance(target, bool)
+                                   or not 1 <= target <= MAX_TARGET_COUNT):
+            raise ChallengeError(422, f"'targetCount' must be an integer 1-{MAX_TARGET_COUNT}")
+        update["targetCount"] = target
+
+    update["updatedAt"] = datetime.utcnow()
+    result = db.user_challenges.update_one({"id": instance_id, "userId": user_id, "status": "active"},
+                                           {"$set": update})
+    if result.matched_count == 0:
+        raise ChallengeError(409, "Completed challenges can't be changed")
+    return db.user_challenges.find_one({"id": instance_id})
+
+
+def delete_instance(db, user_id: str, instance_id: str) -> None:
+    instance = _owned_instance(db, user_id, instance_id)
+    if instance["status"] != "active":
+        raise ChallengeError(409, "Completed challenges stay in your history")
+    result = db.user_challenges.delete_one({"id": instance_id, "userId": user_id, "status": "active"})
+    if result.deleted_count == 0:
+        raise ChallengeError(409, "Completed challenges stay in your history")

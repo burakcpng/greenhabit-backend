@@ -26,6 +26,12 @@ RATE_LIMITS = {
     "invitation_send": {"requests": 10, "window_seconds": 86400}, # 10 invites/day
     "task_share": {"requests": 20, "window_seconds": 3600},       # 20 shares/hour (all share kinds)
     "ai_generate": {"requests": 30, "window_seconds": 3600},      # 30 suggestion batches/hour
+    # v2 challenges
+    "challenge_create": {"requests": 20, "window_seconds": 3600},   # own challenges/hour
+    "challenge_add": {"requests": 60, "window_seconds": 3600},      # adds to my list/hour
+    "challenge_complete": {"requests": 30, "window_seconds": 60},   # completions/min
+    "challenge_suggest": {"requests": 60, "window_seconds": 3600},  # suggestion requests/hour
+    "team_challenge_manage": {"requests": 60, "window_seconds": 3600},  # team admin writes/hour
     "like": {"requests": 60, "window_seconds": 3600},              # 60 likes/hour
     "report": {"requests": 5, "window_seconds": 3600},             # 5 reports/hour
 }
