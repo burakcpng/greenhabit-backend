@@ -804,7 +804,7 @@ def list_team_challenges(db, team_id: str, user_id: str, *, include_hidden: bool
     """
     _require_team(db, team_id)
     if not _team_role(db, team_id, user_id):
-        raise ChallengeError(403, "You are not a member of this team")
+        raise ChallengeError(404, "Team not found")     # same as a missing team: ids can't be probed
     manager = can_manage_team_challenges(db, team_id, user_id)
     if include_hidden and not manager:
         raise ChallengeError(403, "You don't have permission to see hidden team challenges")

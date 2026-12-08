@@ -1077,7 +1077,7 @@ def _require_join_code_manager(db, team_id: str, user_id: str) -> Dict:
     if not team:
         raise HTTPException(status_code=404, detail="Team not found")
     if not PermissionManager.get_member_role(db, team_id, user_id):
-        raise HTTPException(status_code=403, detail="You are not a member of this team")
+        raise HTTPException(status_code=404, detail="Team not found")   # non-members can't probe ids
     if not PermissionManager.can_perform(db, team_id, user_id, "manage_join_code"):
         raise HTTPException(status_code=403, detail="You don't have permission to manage the join code")
     return team

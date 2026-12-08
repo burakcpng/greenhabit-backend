@@ -130,7 +130,7 @@ class TestCreateAndList:
 
     def test_outsiders_cannot_list(self, client, team):
         create(client, team)
-        assert listing(client, team, "outsider").status_code == 403
+        assert listing(client, team, "outsider").status_code == 404   # member-only: same as a missing team
 
     def test_team_challenges_reach_members_through_the_general_list(self, client, team):
         tc = create(client, team).json()["challenge"]

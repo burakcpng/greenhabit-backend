@@ -2552,6 +2552,13 @@ def get_my_team_endpoint(user_id: str = Depends(get_current_user)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get team: {str(e)}")
 
+def _require_team_member(db, team_id: str, user_id: str) -> None:
+    """Team reads are for members only. Everyone else gets the same 404 as for a
+    team that doesn't exist, so team ids can't be probed."""
+    if not db.team_members.find_one({"teamId": team_id, "userId": user_id}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Team not found")
+
+
 @api.get("/teams/{team_id}")
 def get_team_endpoint(
     team_id: str,
@@ -2561,6 +2568,7 @@ def get_team_endpoint(
     try:
         db = get_db()
         from team_system import get_team, get_team_members
+        _require_team_member(db, team_id, user_id)
         
         team = get_team(db, team_id)
         if not team:
@@ -2870,6 +2878,7 @@ def get_team_stats_endpoint(
     try:
         db = get_db()
         from team_system import get_team_stats
+        _require_team_member(db, team_id, user_id)
         
         stats = get_team_stats(db, team_id)
         if not stats:
@@ -2890,6 +2899,7 @@ def get_team_leaderboard_endpoint(
     try:
         db = get_db()
         from team_system import get_team_leaderboard
+        _require_team_member(db, team_id, user_id)
         
         leaderboard = get_team_leaderboard(db, team_id)
         return {"leaderboard": leaderboard, "count": len(leaderboard)}
@@ -2930,6 +2940,7 @@ def get_team_settings_endpoint(
     try:
         db = get_db()
         from team_system import get_team_settings_data
+        _require_team_member(db, team_id, user_id)
         
         result = get_team_settings_data(db, team_id, user_id)
         if not result.get("success", False):
@@ -3377,25 +3388,26 @@ def get_ban_status(user_id: str = Depends(get_current_user)):
     Returns:
         isBanned: bool - Whether the user is currently banned
         appealUrl: str - Instagram URL for ban appeals
+
+    Never answers "not banned" when it could not check: an unreachable database
+    gives 503 (with Retry-After), any other failure 500. The app keeps its last
+    known ban state in both cases.
     """
     try:
         db = get_db()
-        
         user = db.users.find_one({"userId": user_id}, {"isBanned": 1})
-        is_banned = user.get("isBanned", False) if user else False
-        
-        return {
-            "isBanned": is_banned,
-            "appealUrl": "https://www.instagram.com/greenhabitofficial"
-        }
-        
+    except HTTPException:
+        raise                                   # DatabaseUnavailable → 503
     except Exception as e:
-        print(f"❌ Ban status check failed: {e}")
-        # Default to not banned on error (fail open for UX)
-        return {
-            "isBanned": False,
-            "appealUrl": "https://www.instagram.com/greenhabitofficial"
-        }
+        print(f"❌ Ban status check failed: {type(e).__name__}")
+        # A pymongo ConnectionFailure in the chain is turned into 503 by the
+        # app-wide handler above; anything else stays a 500.
+        raise HTTPException(status_code=500, detail="Could not check the ban status") from e
+    is_banned = bool(user.get("isBanned", False)) if user else False
+    return {
+        "isBanned": is_banned,
+        "appealUrl": "https://www.instagram.com/greenhabitofficial"
+    }
 
 
 app.include_router(api)

@@ -73,7 +73,7 @@ class TestCodes:
         assert regenerate(client, team, "member").status_code == 403
 
     def test_outsider_and_unknown_team(self, client, team):
-        assert regenerate(client, team, "joiner").status_code == 403
+        assert regenerate(client, team, "joiner").status_code == 404   # non-members: same as a missing team
         as_user(team["owner"])
         assert client.post("/api/teams/nope/join-code").status_code == 404
 
