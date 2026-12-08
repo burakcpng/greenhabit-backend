@@ -1560,6 +1560,14 @@ def startup_event():
         except Exception as habit_idx_err:
             print(f"❌ Habit index creation failed: {habit_idx_err}")
 
+        # v2 challenges: catalog, instances and points ledger indexes.
+        # Isolated like the habit indexes.
+        try:
+            from challenge_system import ensure_challenge_indexes
+            ensure_challenge_indexes(db)
+        except Exception as challenge_idx_err:
+            print(f"❌ Challenge index creation failed: {challenge_idx_err}")
+
         # ✅ APNs: Validate push notification configuration
         from notification_system import validate_apns_config
         validate_apns_config()
