@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import uuid
+from datetime import datetime
 from urllib.parse import quote
 
 os.environ.setdefault("JWT_SECRET", "test-secret-for-v2-followup-tests-0123456789abcdef")
@@ -159,3 +160,33 @@ class TestAiSuggestions:
         # The budget is per user: someone else is unaffected.
         server.app.dependency_overrides[get_current_user] = lambda: f"other-{uuid.uuid4()}"
         assert client.post("/api/ai/generate-tasks").status_code == 200
+
+
+# ======================== 3. creatorType IS SERVER-OWNED ========================
+
+class TestCreatorType:
+    @pytest.mark.parametrize("sent", ["system", "user", "admin", None])
+    def test_post_tasks_always_stores_user(self, db, client, sent):
+        body = {"title": "My task", "details": "", "category": "Energy", "date": "2030-01-01"}
+        if sent is not None:
+            body["creatorType"] = sent
+        response = client.post("/api/tasks", json=body)
+        assert response.status_code == 201, response.text
+        assert db.tasks.find_one({"id": response.json()["taskId"]})["creatorType"] == "user"
+
+    def test_client_cannot_hide_its_task_as_system(self, db, client, user_id):
+        """A forged "system" task would vanish from the profile list and show as "Green Habit"."""
+        client.post("/api/tasks", json={"title": "Visible", "details": "", "category": "Energy",
+                                        "date": "2030-01-01", "creatorType": "system"})
+        listed = client.get("/api/tasks", params={"date": "2030-01-01"}).json()
+        assert [(t["title"], t["creatorType"], t["creatorName"]) for t in listed] == [("Visible", "user", None)]
+
+        from social_system import get_created_tasks
+        assert [t["title"] for t in get_created_tasks(db, user_id)["tasks"]] == ["Visible"]
+
+    def test_server_side_system_tasks_still_display_as_system(self, db, client, user_id):
+        db.tasks.insert_one({"id": "sys-1", "userId": user_id, "title": "Catalog", "details": "",
+                             "category": "Energy", "date": "2030-01-02", "creatorType": "system",
+                             "isCompleted": False, "createdAt": datetime.utcnow()})
+        listed = client.get("/api/tasks", params={"date": "2030-01-02"}).json()
+        assert listed[0]["creatorType"] == "system" and listed[0]["creatorName"] == "Green Habit"

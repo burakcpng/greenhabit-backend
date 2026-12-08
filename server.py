@@ -68,7 +68,8 @@ class CreateTaskPayload(BaseModel):
     points: Optional[int] = None
     date: Optional[str] = None
     evidenceImagePath: Optional[str] = None  # ✅ FIX: Photo proof persistence
-    creatorType: Optional[str] = "user"  # ✅ Creator Attribution: "system" or "user"
+    # No `creatorType` here: tasks created through this endpoint are always "user".
+    # Only server-side code paths may store "system".
     # v2 step 1: no `sharedBy` here. A client-supplied creator id is never trusted
     # (it would also trigger pushes to that user); only server-side share accepts set it.
     time: Optional[str] = None  # v1.5: optional "HH:mm" (floating wall-clock)
@@ -640,7 +641,7 @@ def create_task(
             "date": task_date,
             "points": clamp_points(payload.points),  # v2 step 1: 1-10, default 3
             "evidenceImagePath": payload.evidenceImagePath,  # ✅ FIX: Save photo proof path
-            "creatorType": payload.creatorType or "user",  # ✅ Creator Attribution
+            "creatorType": "user",  # never taken from the client
             "sharedBy": None,  # v2 step 1: never taken from the client
             "isCompleted": False,
             "completedAt": None,
