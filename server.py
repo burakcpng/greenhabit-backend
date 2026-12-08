@@ -1564,7 +1564,9 @@ def startup_event():
         # Isolated like the habit indexes.
         try:
             from challenge_system import ensure_challenge_indexes
+            from points_ledger import ensure_ledger_indexes
             ensure_challenge_indexes(db)
+            ensure_ledger_indexes(db)
         except Exception as challenge_idx_err:
             print(f"❌ Challenge index creation failed: {challenge_idx_err}")
 
