@@ -409,9 +409,11 @@ def check_new_achievements(db, user_id: str, current_streak: int = 0, tz_id: str
     has_sun = any(_get_weekday(t.get("date")) == 6 for t in user_tasks)
             
     # Additional DB Checks for Social Achievements
-    invites_sent = db.invitations.count_documents({"senderId": user_id})
-    # Check if user is in any team (is a member of any team doc)
-    is_in_team = db.teams.count_documents({"members.userId": user_id}) > 0
+    # Team invitations this user sent (any status). The old `invitations`
+    # collection was never written, so this achievement could not unlock.
+    invites_sent = db.team_invitations.count_documents({"inviterId": user_id})
+    # Membership lives in `team_members` (team docs have no members array).
+    is_in_team = db.team_members.count_documents({"userId": user_id}, limit=1) > 0
     
     checks = {
         "first_task": total_tasks >= 1,
