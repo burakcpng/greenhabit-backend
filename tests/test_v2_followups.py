@@ -190,3 +190,103 @@ class TestCreatorType:
                              "isCompleted": False, "createdAt": datetime.utcnow()})
         listed = client.get("/api/tasks", params={"date": "2030-01-02"}).json()
         assert listed[0]["creatorType"] == "system" and listed[0]["creatorName"] == "Green Habit"
+
+
+# ======================== 4. SHARE CATEGORIES + RATE LIMIT ========================
+
+def _add_profile(db, uid, name="Someone"):
+    db.user_profiles.insert_one({"userId": uid, "displayName": name, "totalPoints": 0,
+                                 "unlockedAchievements": [], "createdAt": datetime.utcnow()})
+
+
+@pytest.fixture
+def share_targets(db, user_id):
+    """A friend to share with and a team (owned by user_id) with one other member."""
+    import team_system
+    _add_profile(db, user_id, "Owner")
+    friend = f"friend-{uuid.uuid4()}"
+    _add_profile(db, friend, "Friend")
+    team_id = team_system.create_team(db, user_id, "Volunteers")["teamId"]
+    member = f"member-{uuid.uuid4()}"
+    _add_profile(db, member, "Member")
+    db.team_members.insert_one({"teamId": team_id, "userId": member, "role": "member",
+                                "joinedAt": datetime.utcnow()})
+    return {"friend": friend, "team_id": team_id}
+
+
+def _share(client, kind, targets, **fields):
+    body = {"title": "Plant a tree", "details": "", "category": "Other"}
+    body.update(fields)
+    if kind == "friend":
+        return client.post("/api/shares", json={"recipientId": targets["friend"], **body})
+    if kind == "team":
+        return client.post(f"/api/teams/{targets['team_id']}/share-task", json=body)
+    return client.post("/api/share", json=body)
+
+
+SHARE_KINDS = ["friend", "team", "link"]
+
+
+def _stored_share_count(db):
+    return (db.task_shares.count_documents({}) + db.team_task_shares.count_documents({})
+            + db.shared_tasks.count_documents({}))
+
+
+class TestShareCategories:
+    @pytest.mark.parametrize("kind", SHARE_KINDS)
+    @pytest.mark.parametrize("category", ["Gardening", "other", "", "Energy ", "<b>x</b>"])
+    def test_unknown_category_is_rejected(self, db, client, share_targets, kind, category):
+        response = _share(client, kind, share_targets, category=category)
+        assert response.status_code == 422, response.text
+        assert _stored_share_count(db) == 0
+
+    @pytest.mark.parametrize("kind", SHARE_KINDS)
+    @pytest.mark.parametrize("category", sorted(server._ALLOWED_TASK_CATEGORIES))
+    def test_whitelisted_categories_are_accepted(self, db, client, share_targets, kind, category):
+        assert _share(client, kind, share_targets, category=category).status_code == 200
+
+    @pytest.mark.parametrize("kind", ["friend", "team"])
+    def test_default_category_is_other_and_allowed(self, db, client, share_targets, kind):
+        body = {"title": "No category given"}
+        if kind == "friend":
+            response = client.post("/api/shares", json={"recipientId": share_targets["friend"], **body})
+            stored = db.task_shares.find_one({})
+        else:
+            response = client.post(f"/api/teams/{share_targets['team_id']}/share-task", json=body)
+            stored = db.team_task_shares.find_one({})
+        assert response.status_code == 200, response.text
+        assert stored["taskCategory"] == "Other"
+
+    def test_tasks_and_habits_keep_the_same_whitelist(self, client):
+        bad_task = client.post("/api/tasks", json={"title": "x", "details": "", "category": "Gardening"})
+        bad_habit = client.post("/api/habits?tz=UTC", json={"title": "x", "category": "Gardening",
+                                                              "recurrence": {"type": "daily"}})
+        assert bad_task.status_code == 422 and bad_habit.status_code == 422
+
+
+class TestShareRateLimit:
+    def test_friend_shares_are_rate_limited(self, db, client, share_targets):
+        from rate_limiter import RATE_LIMITS
+        limit = RATE_LIMITS["task_share"]
+        assert limit == {"requests": 20, "window_seconds": 3600}
+        for _ in range(limit["requests"]):
+            assert _share(client, "friend", share_targets).status_code == 200
+        assert _share(client, "friend", share_targets).status_code == 429
+        assert db.task_shares.count_documents({}) == limit["requests"]
+
+    @pytest.mark.parametrize("kind", ["team", "link"])
+    def test_one_budget_across_share_kinds(self, db, client, share_targets, kind):
+        from rate_limiter import RATE_LIMITS
+        for _ in range(RATE_LIMITS["task_share"]["requests"]):
+            assert _share(client, "friend", share_targets).status_code == 200
+        assert _share(client, kind, share_targets).status_code == 429
+
+    def test_budget_is_per_user(self, db, client, share_targets, user_id):
+        from rate_limiter import RATE_LIMITS
+        for _ in range(RATE_LIMITS["task_share"]["requests"]):
+            _share(client, "friend", share_targets)
+        other = f"other-{uuid.uuid4()}"
+        _add_profile(db, other)
+        server.app.dependency_overrides[get_current_user] = lambda: other
+        response = client.post("/api/shares", json={"recipientId": user_id, "title": "Hi", "category": "Other"})
+        assert response.status_code == 200, response.text

@@ -582,6 +582,16 @@ _ALLOWED_TASK_CATEGORIES = {
 }
 
 
+def _validate_task_category(category: Optional[str]):
+    """Category whitelist shared by tasks, habits and every kind of share (422 otherwise)."""
+    if category is not None and category not in _ALLOWED_TASK_CATEGORIES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid category '{category}'. "
+                   f"Allowed: {sorted(_ALLOWED_TASK_CATEGORIES)}"
+        )
+
+
 @api.post("/tasks", status_code=201)
 def create_task(
     payload: CreateTaskPayload,
@@ -602,12 +612,7 @@ def create_task(
             raise HTTPException(status_code=422, detail=str(e))
 
         # ✅ Category whitelist — reject unknown/arbitrary strings
-        if payload.category not in _ALLOWED_TASK_CATEGORIES:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid category '{payload.category}'. "
-                       f"Allowed: {sorted(_ALLOWED_TASK_CATEGORIES)}"
-            )
+        _validate_task_category(payload.category)
 
         # v1.5: optional time of day and reminders (same rules as habits)
         reminder_offsets = []
@@ -1077,12 +1082,7 @@ def _validate_habit_content(title: Optional[str], details: Optional[str], catego
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
-    if category is not None and category not in _ALLOWED_TASK_CATEGORIES:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Invalid category '{category}'. "
-                   f"Allowed: {sorted(_ALLOWED_TASK_CATEGORIES)}"
-        )
+    _validate_task_category(category)
 
 
 @api.get("/habits")
@@ -1770,8 +1770,8 @@ class ShareTaskPayload(BaseModel):
     taskId: Optional[str] = None   # source task: its stored points are used
 
 
-def _validate_share_text(title: Optional[str], details: Optional[str]):
-    """Same profanity rule as POST /tasks for every kind of share (422 on rejection)."""
+def _validate_share_content(title: Optional[str], details: Optional[str], category: Optional[str]):
+    """Same profanity rule and category whitelist as POST /tasks for every kind of share (422)."""
     try:
         if title:
             ProfanityFilter.validate_content(title, "Task Title")
@@ -1779,6 +1779,7 @@ def _validate_share_text(title: Optional[str], details: Optional[str]):
             ProfanityFilter.validate_content(details, "Task Details")
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+    _validate_task_category(category)
 
 def generate_share_id():
     """Generate a short 6-character ID"""
@@ -1789,7 +1790,8 @@ def generate_share_id():
 def share_task(payload: ShareTaskPayload, user_id: str = Depends(get_current_user)):
     """Create a short share link for a task"""
     try:
-        _validate_share_text(payload.title, payload.details)
+        check_rate_limit(user_id, "task_share")  # one budget for all share kinds
+        _validate_share_content(payload.title, payload.details, payload.category)
         db = get_db()
 
         # Generate unique ID
@@ -2411,6 +2413,7 @@ async def create_share(
 ):
     """Send a task to a friend"""
     try:
+        check_rate_limit(user_id, "task_share")  # one budget for all share kinds
         db = get_db()
         from task_sharing import create_task_share
         from block_system import is_blocked
@@ -2419,7 +2422,7 @@ async def create_share(
         if is_blocked(db, user_id, payload.recipientId):
             raise HTTPException(status_code=403, detail="Interaction not allowed due to block relationship")
 
-        _validate_share_text(payload.title, payload.details)
+        _validate_share_content(payload.title, payload.details, payload.category)
 
         task_data = {
             "title": payload.title,
@@ -2831,7 +2834,8 @@ async def share_task_to_team_endpoint(
 ):
     """Share task to all team members (creator only)"""
     try:
-        _validate_share_text(payload.title, payload.details)
+        check_rate_limit(user_id, "task_share")  # one budget for all share kinds
+        _validate_share_content(payload.title, payload.details, payload.category)
 
         db = get_db()
         from team_system import share_task_to_team
