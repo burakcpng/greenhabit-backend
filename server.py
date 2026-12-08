@@ -1508,15 +1508,6 @@ def startup_event():
         # ✅ APNs: Validate push notification configuration
         from notification_system import validate_apns_config
         validate_apns_config()
-
-        # Seed emission factors only when both collections are empty
-        if db.ef_transport.count_documents({}) == 0 and db.ef_spend.count_documents({}) == 0:
-            try:
-                from seed_factors import seed as seed_emission_factors
-                from db import _mongo_client as _ef_client
-                seed_emission_factors(client=_ef_client)
-            except Exception as seed_err:
-                print(f"⚠️ Emission factor seed failed (non-blocking): {seed_err}")
     except Exception as e:
         print(f"❌ Database connection failed: {e}")
 
@@ -3450,9 +3441,6 @@ def get_ban_status(user_id: str = Depends(get_current_user)):
 
 
 app.include_router(api)
-
-from calc_router import calc_router
-app.include_router(calc_router)
 
 
 
