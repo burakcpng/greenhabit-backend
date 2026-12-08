@@ -46,6 +46,41 @@ app.add_middleware(
 
 # get_db, sanitize_doc, sanitize_docs are imported from db.py
 
+# ======================== DATABASE UNAVAILABLE → 503 ========================
+# Many endpoints end with `except Exception as e: raise HTTPException(500, ...)`.
+# When the real cause is an unreachable database (DatabaseUnavailable from
+# get_db, or a pymongo ConnectionFailure during a query), that 500 still carries
+# the original error in its exception chain. These handlers turn such responses
+# into one short 503 JSON body (no internal error text), with Retry-After.
+
+from fastapi.exception_handlers import http_exception_handler as _default_http_exception_handler
+from fastapi.responses import JSONResponse as _JSONResponse
+from pymongo.errors import ConnectionFailure as _ConnectionFailure
+from starlette.exceptions import HTTPException as _StarletteHTTPException
+from db import DB_UNAVAILABLE_DETAIL, RETRY_AFTER_SECONDS, is_database_unavailable
+
+
+def _db_unavailable_json(retry_after: Optional[str] = None) -> _JSONResponse:
+    return _JSONResponse(
+        status_code=503,
+        content={"detail": DB_UNAVAILABLE_DETAIL},
+        headers={"Retry-After": retry_after or str(RETRY_AFTER_SECONDS)},
+    )
+
+
+@app.exception_handler(_StarletteHTTPException)
+async def _http_exception_with_db_check(request: Request, exc: _StarletteHTTPException):
+    if exc.status_code >= 500 and is_database_unavailable(exc):
+        retry_after = (getattr(exc, "headers", None) or {}).get("Retry-After")
+        return _db_unavailable_json(retry_after)
+    return await _default_http_exception_handler(request, exc)
+
+
+@app.exception_handler(_ConnectionFailure)
+async def _uncaught_db_connection_failure(request: Request, exc: _ConnectionFailure):
+    # A pymongo connection error that no endpoint caught.
+    return _db_unavailable_json()
+
 def get_user_id(x_user_id: Optional[str] = Header(None)) -> str:
     """
     Get user ID from header
@@ -3630,14 +3665,15 @@ def user_profile_redirect(user_id: str):
 # The share page has no scripts, images or fonts: only inline <style> is allowed.
 _SHARE_PAGE_HEADERS = _html_page_headers()
 
-# Static: contains no value from the URL or the database.
-_SHARE_NOT_FOUND_HTML = """<!DOCTYPE html>
+# Static status pages: placeholders are filled only from the fixed strings
+# below, never from the URL or the database.
+_SHARE_STATUS_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="robots" content="noindex">
-    <title>Link not found • GreenHabit</title>
+    <title>__TITLE__ • GreenHabit</title>
     <style>
         body { margin: 0; padding: 40px 20px; min-height: 100vh; display: flex; flex-direction: column;
                align-items: center; justify-content: center; text-align: center;
@@ -3647,15 +3683,31 @@ _SHARE_NOT_FOUND_HTML = """<!DOCTYPE html>
 </head>
 <body>
     <div style="font-size: 64px">🌿</div>
-    <h1>This link doesn't exist</h1>
-    <p>It may have been mistyped or removed.</p>
+    <h1>__HEADING__</h1>
+    <p>__MESSAGE__</p>
 </body>
 </html>
 """
 
+_SHARE_STATUS_TEXT = {
+    404: ("Link not found", "This link doesn't exist", "It may have been mistyped or removed."),
+    503: ("Temporarily unavailable", "We can't load this right now", "Please try again in a moment."),
+    500: ("Something went wrong", "Something went wrong", "Please try again later."),
+}
+
+
+def _share_status_page(status: int) -> HTMLResponse:
+    title, heading, message = _SHARE_STATUS_TEXT[status]
+    html = (_SHARE_STATUS_HTML.replace("__TITLE__", title)
+            .replace("__HEADING__", heading).replace("__MESSAGE__", message))
+    headers = dict(_SHARE_PAGE_HEADERS)
+    if status == 503:
+        headers["Retry-After"] = str(RETRY_AFTER_SECONDS)
+    return HTMLResponse(content=html, status_code=status, headers=headers)
+
 
 def _share_not_found_page() -> HTMLResponse:
-    return HTMLResponse(content=_SHARE_NOT_FOUND_HTML, status_code=404, headers=_SHARE_PAGE_HEADERS)
+    return _share_status_page(404)
 
 
 @app.get("/share/{share_id}", response_class=HTMLResponse)
@@ -3827,5 +3879,9 @@ def share_landing_page(share_id: str):
         </html>
         """
         return HTMLResponse(content=html_content, headers=_SHARE_PAGE_HEADERS)
-    except Exception:
-        return _share_not_found_page()
+    except Exception as e:
+        # Only a missing record is "not found" (handled above). Anything else is
+        # a server-side problem: 503 when the database is unreachable, else 500.
+        # The page is generic; the error type is logged, never shown.
+        print(f"⚠️ Share page error ({type(e).__name__})")
+        return _share_status_page(503 if is_database_unavailable(e) else 500)
