@@ -5,6 +5,11 @@ from datetime import datetime
 from typing import Dict, List, Optional
 from bson import ObjectId
 
+from points import clamp_points
+
+# Keys older share documents may still carry; never returned to clients (v2 step 1).
+_LEGACY_SHARE_KEYS = ("taskPhotoData", "taskEstimatedImpact")
+
 
 async def create_task_share(
     db,
@@ -39,9 +44,7 @@ async def create_task_share(
         "taskTitle": task_data.get("title", ""),
         "taskDetails": task_data.get("details", ""),
         "taskCategory": task_data.get("category", "Other"),
-        "taskPoints": task_data.get("points", 10),
-        "taskEstimatedImpact": task_data.get("estimatedImpact"),
-        "taskPhotoData": task_data.get("photoData"),   # base64 JPEG from sender
+        "taskPoints": clamp_points(task_data.get("points")),
         "status": "pending",
         "createdAt": datetime.utcnow(),
         "updatedAt": datetime.utcnow()
@@ -93,8 +96,8 @@ def get_incoming_shares(db, user_id: str, status: str = "pending") -> List[Dict]
         share["id"] = str(share["_id"])
         del share["_id"]
 
-        # Expose photo data under the key the iOS model expects
-        share["photoData"] = share.pop("taskPhotoData", None)
+        for key in _LEGACY_SHARE_KEYS:
+            share.pop(key, None)
 
         # Format dates
         if "createdAt" in share and share["createdAt"]:
@@ -121,8 +124,8 @@ def get_sent_shares(db, user_id: str) -> List[Dict]:
         recipient = db.user_profiles.find_one({"userId": share["recipientId"]})
         share["recipientName"] = recipient.get("displayName", "GreenHabit User") if recipient else "GreenHabit User"
 
-        # Expose photo data under the key the iOS model expects
-        share["photoData"] = share.pop("taskPhotoData", None)
+        for key in _LEGACY_SHARE_KEYS:
+            share.pop(key, None)
 
         # Format dates
         if "createdAt" in share and share["createdAt"]:
@@ -172,13 +175,10 @@ def accept_share(db, share_id: str, user_id: str, local_date: str = None) -> Dic
         "details": share["taskDetails"],
         "category": share["taskCategory"],
         "date": task_date,
-        "points": share["taskPoints"],
-        "estimatedImpact": share.get("taskEstimatedImpact") or "",
-        "co2Kg": share.get("taskPoints", 10) / 10.0,  # reverse-compute from points
+        "points": clamp_points(share.get("taskPoints")),  # clamped again: covers old share docs
         "isCompleted": False,
         "creatorType": "user",
         "sharedBy": share["senderId"],
-        "evidenceImageData": share.get("taskPhotoData"),
         "createdAt": datetime.utcnow(),
         "updatedAt": datetime.utcnow()
     }

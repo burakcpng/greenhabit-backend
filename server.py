@@ -14,7 +14,7 @@ from db import get_db, sanitize_doc, sanitize_docs
 
 # Import external data files
 from task_templates import TASK_POOL
-from points import clamp_points
+from points import clamp_points, resolve_share_points
 
 from utils.text_safety import ProfanityFilter # ✅ Apple Guideline 1.2 Compliance
 from auth_system import AuthSystem, get_current_user, is_moderator # ✅ NEW Secure Auth
@@ -1758,10 +1758,21 @@ def delete_user_account(user_id: str = Depends(get_current_user)):
 
 class ShareTaskPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
-    details: str = Field(..., max_length=1000)
+    details: str = Field("", max_length=1000)
     category: str
-    points: int = Field(..., ge=0, le=1000)
-    estimatedImpact: str = Field(..., max_length=200)
+    points: Optional[int] = None   # used only without an owned taskId; clamped to 1-10
+    taskId: Optional[str] = None   # source task: its stored points are used
+
+
+def _validate_share_text(title: Optional[str], details: Optional[str]):
+    """Same profanity rule as POST /tasks for every kind of share (422 on rejection)."""
+    try:
+        if title:
+            ProfanityFilter.validate_content(title, "Task Title")
+        if details:
+            ProfanityFilter.validate_content(details, "Task Details")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 def generate_share_id():
     """Generate a short 6-character ID"""
@@ -1772,9 +1783,9 @@ def generate_share_id():
 def share_task(payload: ShareTaskPayload, user_id: str = Depends(get_current_user)):
     """Create a short share link for a task"""
     try:
+        _validate_share_text(payload.title, payload.details)
         db = get_db()
-        # user_id provided by Depends
-        
+
         # Generate unique ID
         share_id = generate_share_id()
         while db.shared_tasks.find_one({"shareId": share_id}):
@@ -1786,11 +1797,10 @@ def share_task(payload: ShareTaskPayload, user_id: str = Depends(get_current_use
             "title": payload.title,
             "details": payload.details,
             "category": payload.category,
-            "points": payload.points,
-            "estimatedImpact": payload.estimatedImpact,
+            "points": resolve_share_points(db, user_id, payload.taskId, payload.points),
             "createdAt": datetime.utcnow()
         }
-        
+
         db.shared_tasks.insert_one(share_doc)
         
         return {
@@ -2382,12 +2392,11 @@ def get_blocked_users_endpoint(
 
 class TaskSharePayload(BaseModel):
     recipientId: str
-    title: str
-    details: str = ""
+    title: str = Field(..., min_length=1, max_length=200)   # same limits as POST /tasks
+    details: str = Field("", max_length=1000)
     category: str = "Other"
-    points: int = 10
-    estimatedImpact: Optional[str] = None
-    photoData: Optional[str] = None   # base64 JPEG from sender's device
+    points: Optional[int] = None   # used only without an owned taskId; clamped to 1-10
+    taskId: Optional[str] = None   # source task: its stored points are used
 
 @api.post("/shares")
 async def create_share(
@@ -2403,14 +2412,15 @@ async def create_share(
         # ✅ Apple 1.2: Block guard — cannot send task to blocked user
         if is_blocked(db, user_id, payload.recipientId):
             raise HTTPException(status_code=403, detail="Interaction not allowed due to block relationship")
-        
+
+        _validate_share_text(payload.title, payload.details)
+
         task_data = {
             "title": payload.title,
             "details": payload.details,
             "category": payload.category,
-            "points": payload.points,
-            "estimatedImpact": payload.estimatedImpact,
-            "photoData": payload.photoData
+            # Never the raw client value: the source task's points or a clamped value
+            "points": resolve_share_points(db, user_id, payload.taskId, payload.points),
         }
 
         result = await create_task_share(db, user_id, payload.recipientId, task_data)
@@ -2529,11 +2539,11 @@ class InviteToTeamPayload(BaseModel):
     userId: str
 
 class ShareTaskToTeamPayload(BaseModel):
-    title: str
-    details: str = ""
+    title: str = Field(..., min_length=1, max_length=200)   # same limits as POST /tasks
+    details: str = Field("", max_length=1000)
     category: str = "Other"
-    points: int = 10
-    estimatedImpact: Optional[str] = None
+    points: Optional[int] = None   # used only without an owned taskId; clamped to 1-10
+    taskId: Optional[str] = None   # source task: its stored points are used
 
 # --- Team CRUD ---
 
@@ -2815,15 +2825,17 @@ async def share_task_to_team_endpoint(
 ):
     """Share task to all team members (creator only)"""
     try:
+        _validate_share_text(payload.title, payload.details)
+
         db = get_db()
         from team_system import share_task_to_team
-        
+
         task_data = {
             "title": payload.title,
             "details": payload.details,
             "category": payload.category,
-            "points": payload.points,
-            "estimatedImpact": payload.estimatedImpact
+            # Never the raw client value: the source task's points or a clamped value
+            "points": resolve_share_points(db, user_id, payload.taskId, payload.points),
         }
         
         result = await share_task_to_team(db, team_id, user_id, task_data)
@@ -3493,6 +3505,17 @@ def user_profile_redirect(user_id: str):
     """
     return HTMLResponse(content=html_content)
 
+# The share page has no scripts, images or fonts: only inline <style> is allowed.
+_SHARE_PAGE_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+        "form-action 'none'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
 @app.get("/share/{share_id}", response_class=HTMLResponse)
 def share_landing_page(share_id: str):
     """HTML Landing Page for when link is opened in browser"""
@@ -3500,15 +3523,26 @@ def share_landing_page(share_id: str):
         db = get_db()
         task = db.shared_tasks.find_one({"shareId": share_id})
         
-        title = task.get('title', 'Eco Task') if task else "Eco Task"
-        points = task.get('points', 0) if task else 0
-        details = task.get('details', 'Join me on GreenHabit!') if task else ""
-        ios_url = f"greenhabit://share?id={share_id}" # Fallback custom scheme
-        universal_url = f"https://greenhabit-backend.onrender.com/share/{share_id}"
-        
-        app_store_id = os.getenv("APP_STORE_ID", "")
+        # v2 step 1 security: every value below ends up in HTML, so each one is
+        # escaped here (database values AND the share_id path segment). The
+        # template itself only interpolates these escaped variables.
+        from html import escape as _esc
+        from urllib.parse import quote as _url_quote
+
+        raw_title = task.get('title', 'Task') if task else "Task"
+        raw_points = task.get('points', 0) if task else 0
+        raw_details = task.get('details', 'Join me on GreenHabit!') if task else ""
+        safe_share_id = _url_quote(str(share_id), safe="")
+
+        title = _esc(str(raw_title), quote=True)
+        points = _esc(str(raw_points), quote=True)
+        details = _esc(str(raw_details), quote=True)
+        ios_url = _esc(f"greenhabit://share?id={safe_share_id}", quote=True)  # Fallback custom scheme
+        universal_url = _esc(f"https://greenhabit-backend.onrender.com/share/{safe_share_id}", quote=True)
+
+        app_store_id = _esc(os.getenv("APP_STORE_ID", ""), quote=True)
         smart_banner_tag = f'<meta name="apple-itunes-app" content="app-id={app_store_id}, app-argument={universal_url}">' if app_store_id else ""
-        
+
         html_content = f"""
         <!DOCTYPE html>
         <html lang="en">
@@ -3518,7 +3552,7 @@ def share_landing_page(share_id: str):
             
             <title>{title} • GreenHabit</title>
             <meta property="og:title" content="{title}">
-            <meta property="og:description" content="Earn {points} points and save carbon with GreenHabit!">
+            <meta property="og:description" content="Earn {points} points with GreenHabit!">
             {smart_banner_tag}
             
             <style>
@@ -3647,6 +3681,6 @@ def share_landing_page(share_id: str):
         </body>
         </html>
         """
-        return HTMLResponse(content=html_content)
+        return HTMLResponse(content=html_content, headers=_SHARE_PAGE_HEADERS)
     except Exception:
-        return HTMLResponse(content="<h1>Task not found</h1>", status_code=404)
+        return HTMLResponse(content="<h1>Task not found</h1>", status_code=404, headers=_SHARE_PAGE_HEADERS)

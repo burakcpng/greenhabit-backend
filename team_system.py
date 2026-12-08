@@ -9,6 +9,8 @@ from bson import ObjectId
 import uuid
 from fastapi import HTTPException
 
+from points import clamp_points
+
 
 # ======================== RBAC ROLE HIERARCHY ========================
 
@@ -625,8 +627,7 @@ async def share_task_to_team(db, team_id: str, sender_id: str, task_data: Dict) 
             "taskTitle": task_data.get("title", ""),
             "taskDetails": task_data.get("details", ""),
             "taskCategory": task_data.get("category", "Other"),
-            "taskPoints": task_data.get("points", 10),
-            "taskEstimatedImpact": task_data.get("estimatedImpact"),
+            "taskPoints": clamp_points(task_data.get("points")),
             "status": "pending",
             "createdAt": datetime.utcnow(),
             "updatedAt": datetime.utcnow()
@@ -673,8 +674,7 @@ def get_pending_team_tasks(db, user_id: str) -> List[Dict]:
             "taskTitle": share["taskTitle"],
             "taskDetails": share["taskDetails"],
             "taskCategory": share["taskCategory"],
-            "taskPoints": share["taskPoints"],
-            "taskEstimatedImpact": share.get("taskEstimatedImpact"),
+            "taskPoints": clamp_points(share.get("taskPoints")),
             "status": share["status"],
             "createdAt": share["createdAt"].isoformat() + "Z" if share.get("createdAt") else None
         })
@@ -704,8 +704,7 @@ def accept_team_task(db, share_id: str, user_id: str) -> Dict:
         "details": share["taskDetails"],
         "category": share["taskCategory"],
         "date": today,
-        "points": share["taskPoints"],
-        "estimatedImpact": share.get("taskEstimatedImpact"),
+        "points": clamp_points(share.get("taskPoints")),  # clamped again: covers old share docs
         "isCompleted": False,
         "createdAt": datetime.utcnow(),
         "updatedAt": datetime.utcnow(),
