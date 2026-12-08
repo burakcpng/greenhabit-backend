@@ -290,3 +290,44 @@ class TestShareRateLimit:
         server.app.dependency_overrides[get_current_user] = lambda: other
         response = client.post("/api/shares", json={"recipientId": user_id, "title": "Hi", "category": "Other"})
         assert response.status_code == 200, response.text
+
+
+# ======================== 5. OLD SHARE LINKS: POINTS CLAMPED ON READ ========================
+
+class TestOldShareLinks:
+    @pytest.fixture
+    def old_link(self, db):
+        def insert(points, share_id="OLD001", **extra):
+            db.shared_tasks.insert_one({"shareId": share_id, "creatorId": "old-user", "title": "Old link",
+                                        "details": "From v1", "category": "Energy", "points": points,
+                                        "createdAt": datetime.utcnow(), **extra})
+            return share_id
+        return insert
+
+    @pytest.mark.parametrize("stored, shown", [(1000, 10), (80, 10), (0, 1), (-5, 1), (7, 7), (None, 3)])
+    def test_json_endpoint_clamps(self, client, old_link, stored, shown):
+        share_id = old_link(stored)
+        body = client.get(f"/api/share/{share_id}").json()
+        assert body["points"] == shown
+
+    def test_json_endpoint_drops_old_co2_text(self, client, old_link):
+        share_id = old_link(1000, estimatedImpact="Saves ~100kg CO₂")
+        assert "estimatedImpact" not in client.get(f"/api/share/{share_id}").json()
+
+    @pytest.mark.parametrize("stored, shown", [(1000, 10), (0, 1), (6, 6)])
+    def test_page_clamps(self, anonymous, old_link, stored, shown):
+        share_id = old_link(stored)
+        html = anonymous.get(f"/share/{share_id}").text
+        assert f"+{shown} Points" in html
+        assert f'content="Earn {shown} points with GreenHabit!"' in html
+        if stored != shown:
+            assert f"+{stored} Points" not in html
+
+    def test_page_for_missing_link_shows_no_points(self, anonymous):
+        html = anonymous.get("/share/NOPE00").text
+        assert "+0 Points" in html
+
+    def test_reading_does_not_rewrite_the_stored_document(self, db, client, old_link):
+        share_id = old_link(1000)
+        client.get(f"/api/share/{share_id}")
+        assert db.shared_tasks.find_one({"shareId": share_id})["points"] == 1000

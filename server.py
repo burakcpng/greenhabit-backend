@@ -1830,7 +1830,11 @@ def get_shared_task(share_id: str):
         task = db.shared_tasks.find_one({"shareId": share_id})
         if not task:
             raise HTTPException(status_code=404, detail="Shared task not found")
-        
+
+        # Old share links may hold pre-v2 values (points up to 1000, CO₂ text):
+        # clamp on read and drop the removed field.
+        task["points"] = clamp_points(task.get("points"))
+        task.pop("estimatedImpact", None)
         return sanitize_doc(task)
     except HTTPException:
         raise
@@ -3597,7 +3601,8 @@ def share_landing_page(share_id: str):
         from urllib.parse import quote as _url_quote
 
         raw_title = task.get('title', 'Task') if task else "Task"
-        raw_points = task.get('points', 0) if task else 0
+        # Old share links may hold pre-v2 points (up to 1000): clamp on read.
+        raw_points = clamp_points(task.get('points')) if task else 0
         raw_details = task.get('details', 'Join me on GreenHabit!') if task else ""
         safe_share_id = _url_quote(str(share_id), safe="")
 
