@@ -187,7 +187,7 @@ class TestPartialUniqueIndex:
 
 def make_habit(database, **overrides):
     body = {
-        "title": "Bike to work", "details": "", "category": "Transport", "co2Kg": 2.4,
+        "title": "Bike to work", "details": "", "category": "Transport", "points": 7,
         "time": "08:00", "recurrence": {"type": "daily"}, "reminderOffsets": [0, 15],
     }
     body.update(overrides)
@@ -221,7 +221,7 @@ class TestMaterializationOnRealServer:
         db.tasks.insert_many(legacy)
         run_all_startup_index_creation(db)
         make_habit(db)
-        make_habit(db, title="Short shower", category="Water", co2Kg=0.5)
+        make_habit(db, title="Short shower", category="Water", points=2)
 
         before = db.tasks.count_documents({"userId": USER, "date": day()})
         assert habit_system.materialize_day(db, USER, habit_system.today_for("UTC")) == 2

@@ -13,7 +13,8 @@ from bson import ObjectId
 from db import get_db, sanitize_doc, sanitize_docs
 
 # Import external data files
-from task_templates import TASK_POOL, parse_co2_impact
+from task_templates import TASK_POOL
+from points import clamp_points
 
 from utils.text_safety import ProfanityFilter # ✅ Apple Guideline 1.2 Compliance
 from auth_system import AuthSystem, get_current_user, is_moderator # ✅ NEW Secure Auth
@@ -63,9 +64,8 @@ class CreateTaskPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     details: str = Field(..., max_length=1000)
     category: str
-    estimatedImpact: str = Field(..., max_length=200)
-    # ✅ ULTRATHINK FIX: Strictly bound custom metrics
-    co2Kg: Optional[float] = Field(None, ge=0.0, le=10.0)
+    # v2 step 1: interim points, clamped server-side to 1-10 (default 3)
+    points: Optional[int] = None
     date: Optional[str] = None
     evidenceImagePath: Optional[str] = None  # ✅ FIX: Photo proof persistence
     creatorType: Optional[str] = "user"  # ✅ Creator Attribution: "system" or "user"
@@ -78,7 +78,7 @@ class UpdateTaskPayload(BaseModel):
     isCompleted: Optional[bool] = None
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     details: Optional[str] = Field(None, max_length=1000)
-    # ✅ ULTRATHINK FIX: Removed category, points, co2Kg, and estimatedImpact to make them immutable
+    # Category and points are immutable after creation
     evidenceImagePath: Optional[str] = None  # ✅ FIX: Photo proof persistence
     completionLocalDate: Optional[str] = None  # ✅ Streak v2: "YYYY-MM-DD" in user's local TZ
     timezoneIdentifier: Optional[str] = None   # ✅ Streak v2: IANA TZ (e.g. "Europe/Istanbul")
@@ -107,7 +107,7 @@ class CreateHabitPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     details: str = Field("", max_length=1000)
     category: str
-    co2Kg: float = Field(..., ge=0.0, le=10.0)
+    points: Optional[int] = None               # v2 step 1: clamped to 1-10, default 3
     time: Optional[str] = None                 # "HH:mm" or null = all-day
     recurrence: HabitRecurrencePayload
     reminderOffsets: List[int] = Field(default_factory=list)  # minutes before `time`, max 2
@@ -119,7 +119,7 @@ class UpdateHabitPayload(BaseModel):
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     details: Optional[str] = Field(None, max_length=1000)
     category: Optional[str] = None
-    co2Kg: Optional[float] = Field(None, ge=0.0, le=10.0)
+    points: Optional[int] = None               # v2 step 1: clamped to 1-10
     time: Optional[str] = None                 # explicit null = make all-day
     recurrence: Optional[HabitRecurrencePayload] = None
     reminderOffsets: Optional[List[int]] = None
@@ -630,10 +630,6 @@ def create_task(
 
         task_id = str(uuid.uuid4())
 
-        server_co2 = payload.co2Kg if payload.co2Kg is not None else parse_co2_impact(payload.estimatedImpact)
-        import math
-        server_points = min(100, int(math.ceil(server_co2 * 10)))
-        
         task_dict = {
             "id": task_id,
             "userId": user_id,
@@ -641,9 +637,7 @@ def create_task(
             "details": payload.details,
             "category": payload.category,
             "date": task_date,
-            "points": server_points,
-            "estimatedImpact": payload.estimatedImpact,
-            "co2Kg": server_co2,
+            "points": clamp_points(payload.points),  # v2 step 1: 1-10, default 3
             "evidenceImagePath": payload.evidenceImagePath,  # ✅ FIX: Save photo proof path
             "creatorType": payload.creatorType or "user",  # ✅ Creator Attribution
             "sharedBy": payload.sharedBy,  # ✅ Original creator for profile-added tasks
@@ -1434,9 +1428,7 @@ async def generate_ai_tasks(tz: Optional[str] = Query(None)):
             "details": task_template["details"],
             "category": category,
             "date": today,
-            "points": task_template["points"],
-            "estimatedImpact": task_template["estimatedImpact"],
-            "co2Kg": task_template.get("co2Kg", parse_co2_impact(task_template["estimatedImpact"]))
+            "points": clamp_points(task_template.get("points")),  # same 1-10 range as POST /tasks
         }
         
         generated_tasks.append(task)

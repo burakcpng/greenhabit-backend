@@ -28,7 +28,6 @@ from auth_system import get_current_user
 from habit_system import (
     HabitError,
     MAX_ACTIVE_HABITS,
-    compute_points,
     materialize_day,
     normalize_recurrence,
     normalize_reminder_offsets,
@@ -56,7 +55,7 @@ def habit_body(**overrides) -> dict:
         "title": "Bike to work",
         "details": "Leave the car at home",
         "category": "Transport",
-        "co2Kg": 2.4,
+        "points": 7,
         "time": "08:00",
         "recurrence": {"type": "daily"},
         "reminderOffsets": [0, 15],
@@ -187,13 +186,6 @@ class TestValidation:
         with pytest.raises(HabitError):
             parse_date(value)
 
-    def test_points_match_task_formula(self):
-        assert compute_points(2.4) == 24
-        assert compute_points(0.05) == 1     # ceil
-        assert compute_points(0.0) == 0
-        assert compute_points(10.0) == 100
-        assert compute_points(50.0) == 100   # capped
-
     def test_virtual_id_roundtrip(self):
         habit_id = str(uuid.uuid4())
         assert parse_virtual_id(virtual_id(habit_id, "2026-03-09")) == (habit_id, "2026-03-09")
@@ -298,16 +290,15 @@ class TestMaterialization:
         assert first[0]["habitId"] == habit["id"]
 
     def test_instance_copies_habit_fields(self, client):
-        habit = create_habit(client, co2Kg=1.5, time="07:30")
+        habit = create_habit(client, points=5, time="07:30")
         task = get_tasks(client, d(0))[0]
         assert task["title"] == "Bike to work"
         assert task["details"] == "Leave the car at home"
         assert task["category"] == "Transport"
         assert task["time"] == "07:30"
         assert task["date"] == d(0)
-        assert task["co2Kg"] == 1.5
-        assert task["points"] == 15
-        assert task["estimatedImpact"] == "Saves ~1.5kg CO₂"
+        assert task["points"] == 5
+        assert "co2Kg" not in task and "estimatedImpact" not in task
         assert task["isCompleted"] is False
         assert task["creatorType"] == "user"
         assert task["habitId"] == habit["id"]
@@ -315,11 +306,11 @@ class TestMaterialization:
         assert not task["id"].startswith("habit_")
 
     def test_instance_points_equal_one_off_task_points(self, db, client, user_id):
-        create_habit(client, co2Kg=3.3)
+        create_habit(client, points=6)
         instance = get_tasks(client, d(0))[0]
         response = client.post("/api/tasks", json={
             "title": "One-off", "details": "", "category": "Transport",
-            "estimatedImpact": "Saves ~3.3kg CO₂", "co2Kg": 3.3, "date": d(0),
+            "points": 6, "date": d(0),
         })
         one_off = db.tasks.find_one({"id": response.json()["taskId"]})
         assert instance["points"] == one_off["points"]
@@ -369,7 +360,7 @@ class TestPartialUniqueIndex:
         for n in range(3):
             response = client.post("/api/tasks", json={
                 "title": f"One-off {n}", "details": "", "category": "Energy",
-                "estimatedImpact": "Saves ~0.5kg CO₂", "date": d(0),
+                "date": d(0),
             })
             assert response.status_code == 201, response.text
         assert db.tasks.count_documents({"userId": user_id, "date": d(0)}) == 3
@@ -405,8 +396,8 @@ class TestVirtualOccurrences:
         assert task["date"] == d(3)
         assert task["isCompleted"] is False
         assert task["time"] == "08:00"
-        assert task["points"] == 24
-        assert task["estimatedImpact"] == "Saves ~2.4kg CO₂"
+        assert task["points"] == 7
+        assert "estimatedImpact" not in task
         assert task["createdAt"].endswith("Z")
         assert db.tasks.count_documents({"userId": user_id}) == 0
 
@@ -427,7 +418,7 @@ class TestVirtualOccurrences:
         create_habit(client)
         client.post("/api/tasks", json={
             "title": "Future one-off", "details": "", "category": "Energy",
-            "estimatedImpact": "Saves ~0.5kg CO₂", "date": d(2),
+            "date": d(2),
         })
         tasks = get_tasks(client, d(2))
         assert len(tasks) == 2
@@ -468,7 +459,7 @@ class TestVirtualOccurrences:
         assert moved["date"] == d(5) and moved["time"] == "18:15"
         assert moved["originHabitId"] == habit["id"]
         assert "habitId" not in moved
-        assert moved["title"] == "Bike to work" and moved["points"] == 24
+        assert moved["title"] == "Bike to work" and moved["points"] == 7
         assert moved["category"] == "Transport" and moved["isCompleted"] is False
 
         assert d(2) in db.habits.find_one({"id": habit["id"]})["skippedDates"]
@@ -563,7 +554,7 @@ class TestTimezone:
         import streak_system
         monkeypatch.setattr(streak_system, "user_today", lambda tz: date(2031, 5, 6))
         response = client.post("/api/tasks?tz=Europe/Istanbul", json={
-            "title": "No date", "details": "", "category": "Energy", "estimatedImpact": "Saves ~0.5kg CO₂",
+            "title": "No date", "details": "", "category": "Energy",
         })
         assert db.tasks.find_one({"id": response.json()["taskId"]})["date"] == "2031-05-06"
 
@@ -572,14 +563,14 @@ class TestTimezone:
         monkeypatch.setattr(streak_system, "user_today", lambda tz: date(2031, 5, 6))
         for url in ["/api/tasks", "/api/tasks?tz=Not/AZone"]:
             response = client.post(url, json={
-                "title": "No date", "details": "", "category": "Energy", "estimatedImpact": "Saves ~0.5kg CO₂",
+                "title": "No date", "details": "", "category": "Energy",
             })
             assert db.tasks.find_one({"id": response.json()["taskId"]})["date"] == date.today().isoformat()
 
     def test_create_task_explicit_date_always_wins(self, db, client):
         response = client.post("/api/tasks?tz=UTC", json={
             "title": "Dated", "details": "", "category": "Energy",
-            "estimatedImpact": "Saves ~0.5kg CO₂", "date": "2030-01-02",
+            "date": "2030-01-02",
         })
         assert db.tasks.find_one({"id": response.json()["taskId"]})["date"] == "2030-01-02"
 
@@ -612,10 +603,10 @@ class TestLegacyClients:
         assert [t["id"] for t in legacy_view] == [t["id"] for t in materialized]
 
     def test_old_ios_create_payload_is_accepted(self, db, client):
-        """Exactly what GHDataModels.CreateTaskPayload encodes today (incl. the ignored `points`)."""
+        """What GHDataModels.CreateTaskPayload encodes; `points` (1-10) is used, extra keys are ignored."""
         response = client.post("/api/tasks", json={
             "title": "Old client task", "details": "From v1.3", "category": "Energy",
-            "date": d(0), "points": 10, "estimatedImpact": "Saves ~1.0kg CO₂",
+            "date": d(0), "points": 10,
         })
         assert response.status_code == 201
         assert set(response.json()) == {"success", "taskId", "message"}
@@ -626,7 +617,7 @@ class TestLegacyClients:
     def test_old_ios_completion_payload_on_one_off_task(self, db, client):
         task_id = client.post("/api/tasks", json={
             "title": "Complete me", "details": "", "category": "Energy",
-            "date": d(0), "points": 10, "estimatedImpact": "Saves ~1.0kg CO₂",
+            "date": d(0), "points": 10,
         }).json()["taskId"]
         response = client.patch(f"/api/tasks/{task_id}", json={
             "isCompleted": True, "completionLocalDate": d(0), "timezoneIdentifier": "UTC",
@@ -667,7 +658,7 @@ class TestLegacyClients:
     def test_patch_with_only_unchanged_date_keeps_old_400(self, client):
         task_id = client.post("/api/tasks", json={
             "title": "T", "details": "", "category": "Energy",
-            "date": d(0), "estimatedImpact": "Saves ~1.0kg CO₂",
+            "date": d(0),
         }).json()["taskId"]
         response = client.patch(f"/api/tasks/{task_id}", json={"date": d(0)})
         assert response.status_code == 400 and response.json()["detail"] == "No fields to update"
@@ -675,7 +666,7 @@ class TestLegacyClients:
     def test_completed_task_echoing_its_date_is_not_rejected(self, db, client):
         task_id = client.post("/api/tasks", json={
             "title": "T", "details": "", "category": "Energy",
-            "date": d(0), "estimatedImpact": "Saves ~1.0kg CO₂",
+            "date": d(0),
         }).json()["taskId"]
         db.tasks.update_one({"id": task_id}, {"$set": {"isCompleted": True, "completedAt": datetime.utcnow()}})
         response = client.patch(f"/api/tasks/{task_id}", json={"title": "Edited", "date": d(0)})
@@ -700,7 +691,7 @@ class TestLegacyClients:
 class TestReschedule:
     def one_off(self, client, **extra) -> str:
         body = {"title": "One-off", "details": "", "category": "Energy",
-                "estimatedImpact": "Saves ~1.0kg CO₂", "date": d(0)}
+                "date": d(0)}
         body.update(extra)
         response = client.post("/api/tasks", json=body)
         assert response.status_code == 201, response.text
@@ -722,7 +713,7 @@ class TestReschedule:
     def test_create_task_rejects_bad_time(self, client):
         response = client.post("/api/tasks", json={
             "title": "T", "details": "", "category": "Energy",
-            "estimatedImpact": "Saves ~1.0kg CO₂", "time": "9am",
+            "time": "9am",
         })
         assert response.status_code == 422
 
@@ -760,7 +751,7 @@ class TestReschedule:
         assert stored["originHabitId"] == habit["id"]
         assert stored["date"] == d(2)
         assert stored["title"] == "Bike to work" and stored["category"] == "Transport"
-        assert stored["points"] == 24 and stored["time"] == "08:00"
+        assert stored["points"] == 7 and stored["time"] == "08:00"
         assert db.habits.find_one({"id": habit["id"]})["skippedDates"] == [d(0)]
 
     def test_no_ghost_after_moving_a_habit_instance(self, db, client, user_id):
@@ -820,7 +811,7 @@ class TestTaskReminders:
 
     def one_off(self, client, expect=201, **extra):
         body = {"title": "One-off", "details": "", "category": "Energy",
-                "estimatedImpact": "Saves ~1.0kg CO₂", "date": d(0)}
+                "date": d(0)}
         body.update(extra)
         response = client.post("/api/tasks", json=body)
         assert response.status_code == expect, response.text
@@ -1065,7 +1056,7 @@ class TestCreateHabit:
         assert body["success"] is True and body["habitId"] == body["habit"]["id"]
         habit = body["habit"]
         assert habit["userId"] == user_id
-        assert habit["points"] == 24 and habit["estimatedImpact"] == "Saves ~2.4kg CO₂"
+        assert habit["points"] == 7 and "estimatedImpact" not in habit and "co2Kg" not in habit
         assert habit["startDate"] == d(0) and habit["endDate"] is None
         assert habit["reminderOffsets"] == [0, 15]
         assert habit["recurrence"] == {"type": "daily"}
@@ -1079,7 +1070,7 @@ class TestCreateHabit:
 
     def test_minimal_payload(self, client):
         response = client.post("/api/habits?tz=UTC", json={
-            "title": "Short shower", "category": "Water", "co2Kg": 0.5, "recurrence": {"type": "daily"},
+            "title": "Short shower", "category": "Water", "recurrence": {"type": "daily"},
         })
         assert response.status_code == 201
         habit = response.json()["habit"]
@@ -1103,8 +1094,7 @@ class TestCreateHabit:
         {"recurrence": {"type": "everyNDays", "interval": 0}},
         {"recurrence": {"type": "yearly"}},
         {"category": "Gardening"},
-        {"co2Kg": 10.5},
-        {"co2Kg": -1},
+        {"points": "lots"},                                           # not an integer
         {"title": ""},
         {"title": "x" * 201},
         {"startDate": "tomorrow"},
@@ -1200,10 +1190,9 @@ class TestEditHabit:
 
     def test_future_occurrences_follow_the_new_definition(self, client):
         habit = create_habit(client)
-        client.patch(f"/api/habits/{habit['id']}?tz=UTC", json={"co2Kg": 5.0, "category": "Energy"})
+        client.patch(f"/api/habits/{habit['id']}?tz=UTC", json={"points": 9, "category": "Energy"})
         future = get_tasks(client, d(3))[0]
-        assert future["points"] == 50 and future["category"] == "Energy"
-        assert future["estimatedImpact"] == "Saves ~5.0kg CO₂"
+        assert future["points"] == 9 and future["category"] == "Energy"
 
     def test_recurrence_change_resets_start_date_to_today(self, db, client):
         habit = create_habit(client, startDate=d(-1))
@@ -1270,7 +1259,7 @@ class TestEditHabit:
         assert client.patch(base, json={}).status_code == 400
         assert client.patch(base, json={"category": "Gardening"}).status_code == 422
         assert client.patch(base, json={"time": "noon"}).status_code == 422
-        assert client.patch(base, json={"co2Kg": 11}).status_code == 422
+        assert client.patch(base, json={"points": "lots"}).status_code == 422
         assert client.patch(base, json={"recurrence": {"type": "weekdays", "weekdays": []}}).status_code == 422
         assert client.patch(base, json={"reminderOffsets": [0, 5, 10]}).status_code == 422
 
@@ -1387,7 +1376,7 @@ class TestDeleteInstance:
         habit = create_habit(client)
         task_id = client.post("/api/tasks", json={
             "title": "One-off", "details": "", "category": "Energy",
-            "estimatedImpact": "Saves ~1.0kg CO₂", "date": d(0),
+            "date": d(0),
         }).json()["taskId"]
         assert client.delete(f"/api/tasks/{task_id}").status_code == 200
         assert db.habits.find_one({"id": habit["id"]})["skippedDates"] == []
@@ -1462,7 +1451,7 @@ class TestSideEffects:
         instance = get_tasks(client, d(0))[0]
         one_off_id = client.post("/api/tasks", json={
             "title": "One-off", "details": "", "category": "Energy",
-            "estimatedImpact": "Saves ~1.0kg CO₂", "date": d(0),
+            "date": d(0),
         }).json()["taskId"]
 
         created = [t["id"] for t in get_created_tasks(db, user_id)["tasks"]]
