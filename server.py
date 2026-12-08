@@ -2907,6 +2907,7 @@ class UpdateTeamSettingsPayload(BaseModel):
     whoCanRemoveMembers: Optional[str] = None
     whoCanChangeSettings: Optional[str] = None
     whoCanManageChallenges: Optional[str] = None
+    whoCanManageJoinCode: Optional[str] = None
 
 class UpdateTeamInfoPayload(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=50)

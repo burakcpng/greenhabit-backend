@@ -28,6 +28,7 @@ DEFAULT_TEAM_SETTINGS = {
     "whoCanRemoveMembers": "admin",    # minimum role to kick members
     "whoCanChangeSettings": "admin",   # minimum role to modify these settings
     "whoCanManageChallenges": "admin", # minimum role to create/edit/hide/reorder team challenges
+    "whoCanManageJoinCode": "admin",   # minimum role to see/regenerate/disable the join code
 }
 
 # Maps setting keys to human-readable action names
@@ -38,6 +39,7 @@ PERMISSION_ACTIONS = {
     "remove_members": "whoCanRemoveMembers",
     "change_settings": "whoCanChangeSettings",
     "manage_challenges": "whoCanManageChallenges",
+    "manage_join_code": "whoCanManageJoinCode",
 }
 
 
@@ -1015,6 +1017,10 @@ def ensure_team_indexes(db):
         # Teams collection
         db.teams.create_index([("id", 1)], unique=True)
         db.teams.create_index([("creatorId", 1)])
+        # v2 join codes: unique among teams that have one
+        db.teams.create_index([("joinCode", 1)], unique=True,
+                              partialFilterExpression={"joinCode": {"$type": "string"}},
+                              name="team_join_code_unique")
         
         # Team members collection
         db.team_members.create_index([("teamId", 1)])
@@ -1040,6 +1046,88 @@ def ensure_team_indexes(db):
 
 
 # ======================== USER DELETION CLEANUP ========================
+
+# ======================== JOIN CODES (v2) ========================
+# A team can have one join code. Anyone with the code can join without an
+# invitation; the one-team-per-user rule still applies. Users allowed by
+# whoCanManageJoinCode (default admin and above; the owner always) can see,
+# regenerate and disable it.
+
+JOIN_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no I, L, O, 0, 1
+JOIN_CODE_LENGTH = 8
+
+
+def _new_join_code() -> str:
+    import secrets
+    return "".join(secrets.choice(JOIN_CODE_ALPHABET) for _ in range(JOIN_CODE_LENGTH))
+
+
+def normalize_join_code(raw) -> Optional[str]:
+    """Upper-case, spaces and dashes removed. None when it can't be a valid code."""
+    if not isinstance(raw, str):
+        return None
+    code = raw.strip().upper().replace(" ", "").replace("-", "")
+    if len(code) != JOIN_CODE_LENGTH or any(ch not in JOIN_CODE_ALPHABET for ch in code):
+        return None
+    return code
+
+
+def _require_join_code_manager(db, team_id: str, user_id: str) -> Dict:
+    team = db.teams.find_one({"id": team_id})
+    if not team:
+        raise HTTPException(status_code=404, detail="Team not found")
+    if not PermissionManager.get_member_role(db, team_id, user_id):
+        raise HTTPException(status_code=403, detail="You are not a member of this team")
+    if not PermissionManager.can_perform(db, team_id, user_id, "manage_join_code"):
+        raise HTTPException(status_code=403, detail="You don't have permission to manage the join code")
+    return team
+
+
+def get_join_code(db, team_id: str, user_id: str) -> Optional[str]:
+    return _require_join_code_manager(db, team_id, user_id).get("joinCode")
+
+
+def regenerate_join_code(db, team_id: str, user_id: str) -> str:
+    """A new random code replaces the old one (the old one stops working at once)."""
+    from pymongo.errors import DuplicateKeyError
+    _require_join_code_manager(db, team_id, user_id)
+    for _ in range(10):
+        code = _new_join_code()
+        try:
+            db.teams.update_one({"id": team_id}, {"$set": {"joinCode": code, "joinCodeUpdatedAt": datetime.utcnow(),
+                                                           "updatedAt": datetime.utcnow()}})
+            return code
+        except DuplicateKeyError:          # astronomically unlikely; try another
+            continue
+    raise HTTPException(status_code=503, detail="Could not create a join code, please try again")
+
+
+def disable_join_code(db, team_id: str, user_id: str) -> None:
+    _require_join_code_manager(db, team_id, user_id)
+    db.teams.update_one({"id": team_id}, {"$set": {"joinCode": None, "joinCodeUpdatedAt": datetime.utcnow(),
+                                                   "updatedAt": datetime.utcnow()}})
+
+
+def join_team_with_code(db, user_id: str, raw_code) -> Dict:
+    """Join by code as a member. Unknown/disabled codes all get the same 404."""
+    from pymongo.errors import DuplicateKeyError
+    code = normalize_join_code(raw_code)
+    team = db.teams.find_one({"joinCode": code}) if code else None
+    if not team:
+        raise HTTPException(status_code=404, detail="Invalid or expired join code")
+    if db.team_members.find_one({"userId": user_id}):
+        raise HTTPException(status_code=409, detail="You are already in a team")
+    try:
+        db.team_members.insert_one({"teamId": team["id"], "userId": user_id, "role": "member",
+                                    "joinedAt": datetime.utcnow(), "joinedVia": "code"})
+    except DuplicateKeyError:              # joined another team concurrently
+        raise HTTPException(status_code=409, detail="You are already in a team")
+    db.teams.update_one({"id": team["id"]}, {"$inc": {"memberCount": 1}, "$set": {"updatedAt": datetime.utcnow()}})
+    # A pending invitation to this team is now moot.
+    db.team_invitations.update_many({"teamId": team["id"], "inviteeId": user_id, "status": "pending"},
+                                    {"$set": {"status": "accepted", "updatedAt": datetime.utcnow()}})
+    return {"success": True, "message": "You have joined the team", "teamId": team["id"], "teamName": team["name"]}
+
 
 def handle_user_deletion_teams(db, user_id: str) -> Dict:
     """

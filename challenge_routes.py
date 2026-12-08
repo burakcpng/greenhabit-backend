@@ -330,3 +330,40 @@ def get_completed_challenges(
     except cs.ChallengeError as e:
         raise _http(e)
     return _jsonable(page)
+
+
+# ======================== TEAM JOIN CODES ========================
+# Join a team without an invitation. Managing the code is gated by the team
+# setting whoCanManageJoinCode (default admin and above; the owner always).
+
+class JoinTeamPayload(BaseModel):
+    code: str = Field(..., max_length=32)
+
+
+@router.post("/teams/join")
+def join_team_with_code(payload: JoinTeamPayload, user_id: str = Depends(get_current_user)):
+    import team_system
+    check_rate_limit(user_id, "team_join")          # limits code guessing
+    return team_system.join_team_with_code(_db(), user_id, payload.code)
+
+
+@router.get("/teams/{team_id}/join-code")
+def get_team_join_code(team_id: str, user_id: str = Depends(get_current_user)):
+    import team_system
+    return {"joinCode": team_system.get_join_code(_db(), team_id, user_id)}
+
+
+@router.post("/teams/{team_id}/join-code")
+def regenerate_team_join_code(team_id: str, user_id: str = Depends(get_current_user)):
+    """Create a new code; the previous one stops working immediately."""
+    import team_system
+    check_rate_limit(user_id, "team_join_code_manage")
+    return {"joinCode": team_system.regenerate_join_code(_db(), team_id, user_id)}
+
+
+@router.delete("/teams/{team_id}/join-code")
+def disable_team_join_code(team_id: str, user_id: str = Depends(get_current_user)):
+    import team_system
+    check_rate_limit(user_id, "team_join_code_manage")
+    team_system.disable_join_code(_db(), team_id, user_id)
+    return {"joinCode": None}
