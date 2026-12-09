@@ -428,6 +428,14 @@ class Attribution:
         out.update(extra)
         if extra.get("creatorHidden"):
             out["creatorId"] = None
+        if out.get("suggestedBy"):
+            # A team challenge that came from a member's suggestion: same rules
+            # as creators (blocked either way or banned: no name, no id).
+            hidden, name = self._user(out["suggestedBy"])
+            out["suggestedByName"] = name
+            out["suggestedByHidden"] = hidden
+            if hidden:
+                out["suggestedBy"] = None
         return out
 
     def instance(self, out: Dict) -> Dict:
@@ -455,6 +463,8 @@ def public_challenge(doc: Dict, *, is_added: bool = False, admin: bool = False,
     if doc.get("scope") == "team":
         out["teamId"] = doc.get("teamId")
         out["sortOrder"] = doc.get("sortOrder", 0)
+        if doc.get("suggestedBy") and attribution is not None:
+            out["suggestedBy"] = doc["suggestedBy"]          # M7c: "Suggested by <name>"
     if doc.get("scope") == "user":
         out["creatorId"] = doc.get("creatorId")
     if admin:
@@ -1148,6 +1158,9 @@ def remove_team_instances(db, team_id: str, user_id: Optional[str] = None) -> in
     query = {"sourceTeamId": team_id, "status": "active"}
     if user_id:
         query["userId"] = user_id
+    # M7c: their pending suggestions to this team go too (all of them when the team goes).
+    from suggestion_system import remove_member_suggestions
+    remove_member_suggestions(db, team_id, user_id)
     return db.user_challenges.delete_many(query).deleted_count
 
 

@@ -8,7 +8,7 @@ blocking pymongo calls never block the event loop.
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StrictInt
 
 import challenge_system as cs
@@ -371,3 +371,84 @@ def disable_team_join_code(team_id: str, user_id: str = Depends(get_current_user
     check_rate_limit(user_id, "team_join_code_manage")
     team_system.disable_join_code(_db(), team_id, user_id)
     return {"joinCode": None}
+
+
+# ======================== TEAM SUGGESTIONS (M7c) ========================
+# A member suggests one of their own challenges to their team; users who can
+# manage the team's challenges add it (as is, or edited) or decline it.
+
+@router.post("/challenges/{challenge_id}/suggest", status_code=201)
+def suggest_to_team(challenge_id: str, user_id: str = Depends(get_current_user)):
+    """2 per UTC day, once per team per challenge, at most 10 pending (429/409)."""
+    import suggestion_system as ss
+    check_rate_limit(user_id, "team_suggestion")
+    try:
+        return {"suggestion": ss.suggest(_db(), user_id, challenge_id)}
+    except cs.ChallengeError as e:
+        raise _http(e)
+
+
+@router.get("/challenges/{challenge_id}/suggestion")
+def get_suggestion_status(challenge_id: str, user_id: str = Depends(get_current_user)):
+    """noTeam | available | pending | onTeam | declined, and the team's name."""
+    import suggestion_system as ss
+    try:
+        return ss.status_for(_db(), user_id, challenge_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+
+
+@router.get("/teams/{team_id}/suggestions")
+def get_team_suggestions(team_id: str, user_id: str = Depends(get_current_user)):
+    import suggestion_system as ss
+    try:
+        rows = ss.list_pending(_db(), team_id, user_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"suggestions": rows, "count": len(rows)})
+
+
+def _notify_added(db, suggester_id: str, team_id: str, challenge_id: str):
+    """Push to the suggester (declines are silent)."""
+    async def send():
+        try:
+            from notification_system import send_push_notification
+            team = db.teams.find_one({"id": team_id}, {"name": 1}) or {}
+            await send_push_notification(
+                db, suggester_id, "Suggestion added",
+                f"Your challenge was added to {team.get('name') or 'your team'}!",
+                {"type": "team_suggestion_added", "teamId": team_id, "challengeId": challenge_id})
+        except Exception as error:   # a failed push never fails the request
+            print(f"⚠️ Suggestion push failed: {error}")
+    return send
+
+
+@router.post("/teams/{team_id}/suggestions/{suggestion_id}/accept")
+def accept_team_suggestion(
+    team_id: str,
+    suggestion_id: str,
+    background: BackgroundTasks,
+    changes: Optional[dict] = Body(None),
+    user_id: str = Depends(get_current_user),
+):
+    """Add as is (no body), or "Edit & add" with title/description/category/points."""
+    import suggestion_system as ss
+    check_rate_limit(user_id, "team_challenge_manage")
+    db = _db()
+    try:
+        doc, suggester_id = ss.accept(db, team_id, user_id, suggestion_id, changes)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    background.add_task(_notify_added(db, suggester_id, team_id, doc["id"]))
+    return _jsonable({"challenge": cs.public_challenge(doc, admin=True, attribution=cs.Attribution(db, user_id))})
+
+
+@router.post("/teams/{team_id}/suggestions/{suggestion_id}/decline")
+def decline_team_suggestion(team_id: str, suggestion_id: str, user_id: str = Depends(get_current_user)):
+    import suggestion_system as ss
+    check_rate_limit(user_id, "team_challenge_manage")
+    try:
+        ss.decline(_db(), team_id, user_id, suggestion_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return {"success": True}
