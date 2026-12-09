@@ -230,6 +230,7 @@ class TeamChallengePayload(BaseModel):
     description: str = Field(..., max_length=cs.DESCRIPTION_MAX)
     category: str
     points: StrictInt
+    templateId: Optional[str] = Field(None, max_length=64)   # "Customize for team": the source challenge
 
 
 @router.post("/teams/{team_id}/challenges", status_code=201)
@@ -238,7 +239,7 @@ def create_team_challenge(team_id: str, payload: TeamChallengePayload, user_id: 
     try:
         doc = cs.create_team_challenge(_db(), team_id, user_id, title=payload.title,
                                        description=payload.description, category=payload.category,
-                                       points=payload.points)
+                                       points=payload.points, template_id=payload.templateId)
     except cs.ChallengeError as e:
         raise _http(e)
     return _jsonable({"challenge": cs.public_challenge(doc, admin=True, attribution=cs.Attribution(_db(), user_id))})
@@ -283,7 +284,9 @@ def bulk_create_team_challenges(
     user_id: str = Depends(get_current_user),
 ):
     """
-    Up to 100 team challenges in the seed-file format, all or nothing.
+    Up to 100 team challenges in the seed-file format, all or nothing; or
+    {"sourceIds": [...]}: copies of catalog/community challenges, made on the
+    server from the sources (all or nothing, none already on the team).
     ?dryRun=true returns the validation report without writing.
     """
     check_rate_limit(user_id, "team_challenge_manage")

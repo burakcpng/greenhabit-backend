@@ -386,3 +386,104 @@ class TestCleanup:
         as_user(team["member"])
         client.post(f"/api/teams/{team['id']}/leave")
         assert db.user_challenges.find_one({"id": admin_inst["id"]}) is not None
+
+
+# ======================== FROM THE CATALOG (M7b) ========================
+
+class TestFromCatalog:
+    """Catalog/community challenges copied to the team on the server, remembered as templateId."""
+
+    def catalog_ids(self, db, n):
+        return [d["id"] for d in db.challenges.find({"scope": "global"}).sort("sortOrder", 1).limit(n)]
+
+    def copy(self, client, team, ids, as_role="admin", dry=False):
+        as_user(team[as_role])
+        return client.post(f"/api/teams/{team['id']}/challenges/bulk", json={"sourceIds": ids},
+                           params={"dryRun": "true"} if dry else None)
+
+    def test_add_as_is_copies_the_source_on_the_server(self, db, client, team):
+        source_id = self.catalog_ids(db, 1)[0]
+        source = db.challenges.find_one({"id": source_id})
+        response = self.copy(client, team, [source_id])
+        assert response.status_code == 200, response.json()
+        doc = db.challenges.find_one({"id": response.json()["created"][0]})
+        assert doc["scope"] == "team" and doc["teamId"] == team["id"]
+        assert doc["templateId"] == source_id
+        assert (doc["title"], doc["description"], doc["category"], doc["points"]) == (
+            source["title"], source["description"], source["category"], source["points"])
+        listed = listing(client, team, as_role="admin", includeHidden="true").json()["challenges"]
+        assert [c["templateId"] for c in listed] == [source_id], "managers see where it came from"
+        member_view = listing(client, team, as_role="member").json()["challenges"]
+        assert "templateId" not in member_view[0]
+
+    def test_many_at_once_in_order_all_or_nothing(self, db, client, team):
+        ids = self.catalog_ids(db, 3)
+        self.copy(client, team, ids[:1])
+        dry = self.copy(client, team, ids, dry=True)
+        assert dry.status_code == 422
+        assert dry.json()["detail"]["errors"] == ["sourceIds[0]: already on your team"]
+        assert db.challenges.count_documents({"scope": "team"}) == 1, "nothing added"
+        ok = self.copy(client, team, ids[1:], dry=True)
+        assert ok.status_code == 200 and ok.json()["created"] == []
+        saved = self.copy(client, team, ids[1:])
+        assert len(saved.json()["created"]) == 2
+        docs = list(db.challenges.find({"teamId": team["id"]}).sort("sortOrder", 1))
+        assert [d["templateId"] for d in docs] == ids
+
+    def test_hidden_copies_still_count_as_on_the_team(self, db, client, team):
+        source_id = self.catalog_ids(db, 1)[0]
+        copy_id = self.copy(client, team, [source_id]).json()["created"][0]
+        client.patch(f"/api/teams/{team['id']}/challenges/{copy_id}", json={"hidden": True})
+        assert self.copy(client, team, [source_id]).status_code == 422
+
+    @pytest.mark.parametrize("bad, message", [
+        (["nope"], "challenge not found"),
+        ([], "non-empty list"),
+        ("x", "non-empty list"),
+    ])
+    def test_unknown_sources(self, db, client, team, bad, message):
+        response = self.copy(client, team, bad)
+        assert response.status_code == 422
+        assert any(message in e for e in response.json()["detail"]["errors"])
+
+    def test_a_source_listed_twice(self, db, client, team):
+        source_id = self.catalog_ids(db, 1)[0]
+        errors = self.copy(client, team, [source_id, source_id]).json()["detail"]["errors"]
+        assert errors == ["sourceIds[1]: listed twice"]
+
+    def test_team_and_invisible_sources_are_refused(self, db, client, team):
+        own_team = create(client, team, title="Team one").json()["challenge"]["id"]
+        stranger = new_user_id("stranger")
+        add_profile(db, stranger, "Stranger", public=False)   # private profile, not followed
+        db.challenges.insert_one({"id": "private-one", "scope": "user", "creatorId": stranger, "title": "P",
+                                  "description": "p", "category": "other", "points": 3, "hidden": False})
+        errors = self.copy(client, team, [own_team, "private-one"]).json()["detail"]["errors"]
+        assert errors == ["sourceIds[0]: challenge not found", "sourceIds[1]: challenge not found"]
+
+    def test_a_community_challenge_can_be_copied(self, db, client, team):
+        as_user(team["admin"])
+        mine = client.post("/api/challenges", json={"title": "My walk", "description": "Walk.",
+                                                    "category": "physical", "points": 4}).json()["challenge"]
+        assert self.copy(client, team, [mine["id"]]).status_code == 200
+
+    def test_members_cannot_copy(self, db, client, team):
+        assert self.copy(client, team, self.catalog_ids(db, 1), as_role="member").status_code == 403
+
+    def test_sources_and_entries_cannot_be_mixed(self, db, client, team):
+        as_user(team["admin"])
+        response = client.post(f"/api/teams/{team['id']}/challenges/bulk",
+                               json={"sourceIds": self.catalog_ids(db, 1), "challenges": entries(1)})
+        assert response.status_code == 422
+
+    def test_customize_for_team_keeps_the_source(self, db, client, team):
+        source_id = self.catalog_ids(db, 1)[0]
+        response = create(client, team, as_role="admin", title="Our version", templateId=source_id)
+        assert response.status_code == 201, response.json()
+        assert response.json()["challenge"]["templateId"] == source_id
+        assert response.json()["challenge"]["title"] == "Our version", "the form's fields, not the source's"
+        again = create(client, team, as_role="admin", title="Again", templateId=source_id)
+        assert again.status_code == 409
+        assert self.copy(client, team, [source_id]).status_code == 422, "add as is sees it too"
+
+    def test_customize_with_an_unknown_source(self, client, team):
+        assert create(client, team, as_role="admin", templateId="nope").status_code == 404

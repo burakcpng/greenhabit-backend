@@ -136,7 +136,8 @@ def clean_text(value: Optional[str]) -> str:
 #   id, seedKey (seeded only, internal), title, description, points (1-10),
 #   category, scope ("global"|"team"|"user"), teamId (team), creatorId (user),
 #   createdBy/updatedBy (team: who created/edited it, internal audit),
-#   templateId (user: catalog challenge it started from), repeatable (False),
+#   templateId (user/team: the catalog or community challenge it started from;
+#   a team has at most one challenge per templateId), repeatable (False),
 #   hidden (False), sortOrder (global: file order; team: admin order),
 #   createdAt, updatedAt
 #
@@ -459,6 +460,10 @@ def public_challenge(doc: Dict, *, is_added: bool = False, admin: bool = False,
     if admin:
         out.update({"hidden": bool(doc.get("hidden")), "createdBy": doc.get("createdBy"),
                     "updatedBy": doc.get("updatedBy"), "updatedAt": doc.get("updatedAt")})
+        if doc.get("scope") == "team":
+            # Managers see which catalog/community challenge a team one came from
+            # ("On your team" in the app).
+            out["templateId"] = doc.get("templateId")
     if attribution is not None:
         attribution.challenge(out)
     return out
@@ -897,23 +902,108 @@ def _next_team_order(db, team_id: str) -> int:
     return (last[0].get("sortOrder", -1) + 1) if last else 0
 
 
-def _team_challenge_doc(team_id: str, actor_id: str, values: Dict, sort_order: int, now, seed_key=None) -> Dict:
+def _team_challenge_doc(team_id: str, actor_id: str, values: Dict, sort_order: int, now, seed_key=None,
+                        template_id: Optional[str] = None) -> Dict:
     import uuid
     doc = {"id": str(uuid.uuid4()), **values, "scope": "team", "teamId": team_id, "creatorId": None,
            "createdBy": actor_id, "updatedBy": actor_id, "repeatable": False, "hidden": False,
            "sortOrder": sort_order, "createdAt": now, "updatedAt": now}
     if seed_key is not None:
         doc["seedKey"] = seed_key
+    if template_id is not None:
+        doc["templateId"] = template_id
     return doc
 
 
-def create_team_challenge(db, team_id: str, actor_id: str, *, title, description, category, points) -> Dict:
+TEAM_SOURCE_SCOPES = ("global", "user")
+
+
+def _team_source(db, viewer: "_Viewer", source_id) -> Optional[Dict]:
+    """A catalog or community challenge the actor can see, or None."""
+    if not isinstance(source_id, str) or not source_id:
+        return None
+    source = db.challenges.find_one({"id": source_id})
+    if not source or source.get("scope") not in TEAM_SOURCE_SCOPES or not viewer.can_see(source):
+        return None
+    return source
+
+
+def team_template_ids(db, team_id: str, source_ids: Iterable) -> set:
+    """Which of these sources the team already has (hidden ones count)."""
+    ids = list(set(source_ids))
+    if not ids:
+        return set()
+    return {d["templateId"] for d in db.challenges.find(
+        {"scope": "team", "teamId": team_id, "templateId": {"$in": ids}}, {"templateId": 1})}
+
+
+def create_team_challenge(db, team_id: str, actor_id: str, *, title, description, category, points,
+                          template_id: Optional[str] = None) -> Dict:
+    """
+    A new team challenge from the form. With template_id (a catalog/community
+    challenge the actor can see) it is a customized copy; a team holds one
+    challenge per source (409 when it is already there).
+    """
     from datetime import datetime
     _require_manager(db, team_id, actor_id)
     values = validate_challenge_fields(title, description, category, points)
-    doc = _team_challenge_doc(team_id, actor_id, values, _next_team_order(db, team_id), datetime.utcnow())
+    if template_id is not None:
+        if _team_source(db, _Viewer(db, actor_id), template_id) is None:
+            raise ChallengeError(404, "Source challenge not found")
+        if team_template_ids(db, team_id, [template_id]):
+            raise ChallengeError(409, "This challenge is already on your team")
+    doc = _team_challenge_doc(team_id, actor_id, values, _next_team_order(db, team_id), datetime.utcnow(),
+                              template_id=template_id)
     db.challenges.insert_one(doc)
     return doc
+
+
+def copy_to_team(db, team_id: str, actor_id: str, source_ids, *, dry_run: bool = False) -> Dict:
+    """
+    Copy catalog/community challenges to the team as they are, all or nothing
+    (bulk endpoint with {"sourceIds": [...]}). Fields come from the source on
+    the server, never from the client; each copy remembers its source as
+    templateId. Same report shape as the file import.
+    """
+    from datetime import datetime
+    errors: List[str] = []
+    if not isinstance(source_ids, list) or not source_ids:
+        return {"valid": False, "errors": ["'sourceIds' must be a non-empty list"], "count": 0, "created": [], "keys": []}
+    if len(source_ids) > BULK_MAX:
+        return {"valid": False, "errors": [f"at most {BULK_MAX} challenges per request (got {len(source_ids)})"],
+                "count": len(source_ids), "created": [], "keys": []}
+    viewer = _Viewer(db, actor_id)
+    taken = team_template_ids(db, team_id, [s for s in source_ids if isinstance(s, str)])
+    sources, seen = [], set()
+    for index, source_id in enumerate(source_ids):
+        where = f"sourceIds[{index}]"
+        source = _team_source(db, viewer, source_id)
+        if source is None:
+            errors.append(f"{where}: challenge not found")
+        elif source_id in seen:
+            errors.append(f"{where}: listed twice")
+        elif source_id in taken:
+            errors.append(f"{where}: already on your team")
+        else:
+            sources.append(source)
+        if isinstance(source_id, str):
+            seen.add(source_id)
+    if errors or dry_run:
+        return {"valid": not errors, "errors": errors, "count": len(source_ids), "created": [], "keys": []}
+    now = datetime.utcnow()
+    order = _next_team_order(db, team_id)
+    docs = []
+    for offset, source in enumerate(sources):
+        values = {"title": source.get("title", ""), "description": source.get("description", ""),
+                  "category": source.get("category") if is_valid_category(source.get("category")) else DEFAULT_CATEGORY,
+                  "points": source.get("points") if is_valid_points(source.get("points")) else MIN_POINTS}
+        docs.append(_team_challenge_doc(team_id, actor_id, values, order + offset, now, template_id=source["id"]))
+    try:
+        db.challenges.insert_many(docs, ordered=True)
+    except Exception:
+        db.challenges.delete_many({"id": {"$in": [d["id"] for d in docs]}})
+        raise ChallengeError(409, "The challenges could not be saved; nothing was created. Please try again.")
+    return {"valid": True, "errors": [], "count": len(docs), "created": [d["id"] for d in docs], "keys": []}
 
 
 TEAM_EDITABLE = ("title", "description", "category", "points", "hidden")
@@ -1009,6 +1099,11 @@ def bulk_create_team_challenges(db, team_id: str, actor_id: str, body, *, dry_ru
     _require_manager(db, team_id, actor_id)
     if not isinstance(body, dict):
         return {"valid": False, "errors": ["the body must be a JSON object"], "count": 0, "created": [], "keys": []}
+    if "sourceIds" in body:
+        if set(body) != {"sourceIds"}:
+            return {"valid": False, "errors": ["send either 'sourceIds' or 'challenges', not both"],
+                    "count": 0, "created": [], "keys": []}
+        return copy_to_team(db, team_id, actor_id, body["sourceIds"], dry_run=dry_run)
     entries = body.get("challenges")
     if isinstance(entries, list) and len(entries) <= BULK_MAX:
         _assign_missing_keys(db, team_id, entries)
