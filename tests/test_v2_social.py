@@ -229,6 +229,9 @@ def test_creator_activity_today(world):
     call(world, "bob", "post", f"/challenges/{world['cid']}/add")
     activity = call(world, "mia", "get", "/me/creator-activity").json()
     assert (activity["likes"], activity["adds"], activity["points"], activity["dailyCap"]) == (2, 1, 3, 10)
+    call(world, "eve", "delete", f"/challenges/{world['cid']}/like")
+    activity = call(world, "mia", "get", "/me/creator-activity").json()
+    assert (activity["likes"], activity["points"]) == (1, 2), "net points: the unlike took one back"
 
 
 def test_deleting_the_challenge_removes_likes_but_keeps_points(world):

@@ -20,6 +20,12 @@ SEED = json.load(open(os.path.join(os.path.dirname(__file__), "..", "seed", "cha
                       encoding="utf-8"))
 
 
+def utc_today() -> str:
+    """The day as the server sees it with tz=UTC (date.today() is the Mac's local day)."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).date().isoformat()
+
+
 @pytest.fixture
 def db():
     database = new_db()
@@ -47,7 +53,7 @@ def complete_task(client, task_id, day):
 
 class TestTasksAndHabitsGiveNothing:
     def test_completing_a_task(self, db, client, user_id):
-        today = date.today().isoformat()
+        today = utc_today()
         task_id = client.post("/api/tasks", json={"title": "t", "details": "", "category": "other",
                                                   "date": today}).json()["taskId"]
         body = complete_task(client, task_id, today).json()
@@ -58,13 +64,13 @@ class TestTasksAndHabitsGiveNothing:
 
     def test_completing_a_habit_instance(self, db, client, user_id):
         client.post("/api/habits?tz=UTC", json={"title": "h", "category": "other", "recurrence": {"type": "daily"}})
-        today = date.today().isoformat()
+        today = utc_today()
         instance = client.get("/api/tasks", params={"date": today, "tz": "UTC"}).json()[0]
         assert complete_task(client, instance["id"], today).status_code == 200
         assert db.points_ledger.count_documents({}) == 0
 
     def test_uncompleting_and_deleting_tasks_touch_no_points(self, db, client, user_id):
-        today = date.today().isoformat()
+        today = utc_today()
         task_id = client.post("/api/tasks", json={"title": "t", "details": "", "category": "other",
                                                   "date": today}).json()["taskId"]
         complete_task(client, task_id, today)

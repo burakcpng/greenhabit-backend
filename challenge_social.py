@@ -256,14 +256,23 @@ def top_challenges(db, viewer_id: str, *, limit: int = TOP_DEFAULT) -> List[Dict
 # ======================== CREATOR ACTIVITY (in-app notice) ========================
 
 def creator_activity_today(db, creator_id: str, now: Optional[datetime] = None) -> Dict:
-    """Likes and adds my challenges got today (UTC), and the creator points earned today."""
+    """
+    Likes and adds my challenges got today (UTC), and the creator points I
+    keep from today: rewards minus unlike reversals (the cap counts rewards only).
+    """
     start = _day_start(_utc_now(now))
     window = {"creatorId": creator_id, "createdAt": {"$gte": start, "$lt": start + timedelta(days=1)}}
+    net = db.points_ledger.aggregate([
+        {"$match": {"userId": creator_id, "createdAt": {"$gte": start, "$lt": start + timedelta(days=1)},
+                    "$or": [{"reason": points_ledger.REASON_CREATOR_REWARD},
+                            {"reason": points_ledger.REASON_ADJUSTMENT, "refs.event": "unlike"}]}},
+        {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
+    ])
     return {
         "date": start.strftime("%Y-%m-%d"),
         "likes": db.challenge_likes.count_documents(window),
         "adds": db.challenge_adds.count_documents(window),
-        "points": creator_points_today(db, creator_id, now),
+        "points": max(0, next((r["total"] for r in net), 0)),
         "dailyCap": CREATOR_DAILY_CAP,
     }
 
