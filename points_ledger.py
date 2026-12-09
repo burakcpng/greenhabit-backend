@@ -9,9 +9,13 @@ Append-only collection `points_ledger`:
 Reasons
   challenge_completion   implemented: the completer earns the instance's points
                          (0 for their own challenge). Key: challenge_completion:{instanceId}
-  creator_reward         reserved: a challenge's creator rewarded when another user
-                         adds/completes it. Key: creator_reward:{event}:{instanceId}
-  adjustment             reserved: moderation corrections (e.g. a negative amount)
+  creator_reward         implemented (M10, challenge_social): the creator of a user
+                         challenge gets 1 point when someone adds it or likes it,
+                         once per (event, challenge, user); 0 over the daily cap.
+                         Key: creator_reward:{add|like}:{challengeId}:{userId}
+  adjustment             implemented for unlike (reverses a paid like point once).
+                         Key: adjustment:unlike:{challengeId}:{userId}. Also meant
+                         for moderation corrections.
 
 Nothing updates or deletes entries except account deletion and the v2 reset
 script. totalPoints and level are always derived from the entries.
@@ -24,8 +28,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from pymongo.errors import DuplicateKeyError
 
 REASON_CHALLENGE_COMPLETION = "challenge_completion"
-REASON_CREATOR_REWARD = "creator_reward"      # reserved, not written yet
-REASON_ADJUSTMENT = "adjustment"              # reserved, not written yet
+REASON_CREATOR_REWARD = "creator_reward"      # M10: adds and likes of a user challenge
+REASON_ADJUSTMENT = "adjustment"              # M10: unlike reversal (negative amount)
 REASONS = frozenset({REASON_CHALLENGE_COMPLETION, REASON_CREATOR_REWARD, REASON_ADJUSTMENT})
 
 POINTS_PER_LEVEL = 100

@@ -390,6 +390,7 @@ class Attribution:
         self.blocked = set(get_all_blocked_ids(db, viewer_id)) if viewer_id else set()
         self._users: Dict[str, Tuple[bool, Optional[str]]] = {}
         self._teams: Dict[str, Optional[str]] = {}
+        self._liked: Optional[set] = None
 
     def _user(self, user_id: str) -> Tuple[bool, Optional[str]]:
         """(hidden, display name)"""
@@ -423,9 +424,18 @@ class Attribution:
             return {"creatorName": name, "creatorHidden": hidden}
         return {}
 
+    def liked(self, challenge_id: str) -> bool:
+        """M10: has the viewer liked this challenge (loaded once per request)."""
+        if self._liked is None:
+            self._liked = {d["challengeId"] for d in self.db.challenge_likes.find(
+                {"userId": self.viewer_id}, {"challengeId": 1})} if self.viewer_id else set()
+        return challenge_id in self._liked
+
     def challenge(self, out: Dict) -> Dict:
         extra = self.fields(out.get("scope"), out.get("creatorId"), out.get("teamId"))
         out.update(extra)
+        if out.get("scope") == "user":
+            out["likedByMe"] = self.liked(out["id"])
         if extra.get("creatorHidden"):
             out["creatorId"] = None
         if out.get("suggestedBy"):
@@ -467,6 +477,9 @@ def public_challenge(doc: Dict, *, is_added: bool = False, admin: bool = False,
             out["suggestedBy"] = doc["suggestedBy"]          # M7c: "Suggested by <name>"
     if doc.get("scope") == "user":
         out["creatorId"] = doc.get("creatorId")
+        # M10: likes and the number of people who added it
+        out["likeCount"] = max(0, int(doc.get("likeCount") or 0))
+        out["addCount"] = max(0, int(doc.get("addCount") or 0))
     if admin:
         out.update({"hidden": bool(doc.get("hidden")), "createdBy": doc.get("createdBy"),
                     "updatedBy": doc.get("updatedBy"), "updatedAt": doc.get("updatedAt")})
@@ -576,9 +589,12 @@ def add_to_list(db, user_id: str, challenge_id: str, *, viewer: Optional["_Viewe
     instance = _new_instance(challenge, user_id, datetime.utcnow())
     try:
         db.user_challenges.insert_one(instance)
-        return instance, True
     except DuplicateKeyError:                      # a concurrent add won
         return db.user_challenges.find_one({"userId": user_id, "challengeId": challenge_id, "cycle": 0}), False
+    # M10: someone else's challenge, added for the first time: count it, maybe reward its creator.
+    from challenge_social import record_add
+    record_add(db, challenge, user_id)
+    return instance, True
 
 
 # ======================== USER-CREATED CHALLENGES ========================
@@ -692,6 +708,8 @@ def delete_user_challenge(db, user_id: str, challenge_id: str) -> Dict:
     removed = db.user_challenges.delete_many(
         {"userId": user_id, "challengeId": challenge_id, "status": "active"}).deleted_count
     withdrawn = withdraw_sources(db, [challenge_id])
+    from challenge_social import delete_challenge_social
+    delete_challenge_social(db, challenge_id)       # likes and add marks; earned points stay
     db.challenges.delete_one({"id": challenge_id, "scope": "user", "creatorId": user_id})
     return {"removedFromList": removed, "suggestionsWithdrawn": withdrawn}
 

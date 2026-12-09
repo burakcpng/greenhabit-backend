@@ -1378,9 +1378,11 @@ def startup_event():
             from challenge_system import ensure_challenge_indexes
             from points_ledger import ensure_ledger_indexes
             from suggestion_system import ensure_suggestion_indexes
+            from challenge_social import ensure_social_indexes
             ensure_challenge_indexes(db)
             ensure_ledger_indexes(db)
             ensure_suggestion_indexes(db)
+            ensure_social_indexes(db)
         except Exception as challenge_idx_err:
             print(f"❌ Challenge index creation failed: {challenge_idx_err}")
 
@@ -1589,6 +1591,8 @@ def _perform_full_deletion(user_id: str):
         instances_result = db.user_challenges.delete_many({"userId": user_id})
         ledger_result = db.points_ledger.delete_many({"userId": user_id})
         from suggestion_system import delete_user_suggestions, withdraw_sources
+        from challenge_social import delete_user_social
+        delete_user_social(db, user_id)          # M10: their likes/adds (counters drop), and those on their challenges
         withdraw_sources(db, [d["id"] for d in db.challenges.find({"scope": "user", "creatorId": user_id}, {"id": 1})])
         delete_user_suggestions(db, user_id)
         own_challenges_result = db.challenges.delete_many({"scope": "user", "creatorId": user_id})

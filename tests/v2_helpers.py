@@ -31,6 +31,10 @@ def new_db():
             challenge_system.ensure_challenge_indexes(database)
         import points_ledger
         points_ledger.ensure_ledger_indexes(database)
+        import challenge_social
+        challenge_social.ensure_social_indexes(database)
+        import suggestion_system
+        suggestion_system.ensure_suggestion_indexes(database)
     except ImportError:
         pass
     return database

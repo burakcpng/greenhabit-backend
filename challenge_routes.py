@@ -323,6 +323,46 @@ def bulk_create_team_challenges(
 
 # ======================== PROFILES: COMPLETED CHALLENGES ========================
 
+def _profile_lists_visible(db, viewer_id: str, target_id: str) -> bool:
+    """
+    The gate for a profile's challenge lists (Completed, Created): blocked
+    (either way) or banned profiles are 403; a private profile shows them only
+    to followers; "showStats: false" hides them from others (False = empty
+    list). Moderators and the owner see everything.
+    """
+    from auth_system import is_moderator
+    from block_system import is_blocked
+    if viewer_id == target_id or is_moderator(db, viewer_id):
+        return True
+    if is_blocked(db, viewer_id, target_id):
+        raise HTTPException(status_code=403, detail="Profile unavailable")
+    target = db.users.find_one({"userId": target_id}, {"isBanned": 1})
+    if target and target.get("isBanned"):
+        raise HTTPException(status_code=403, detail="Profile unavailable")
+    privacy = db.user_privacy.find_one({"userId": target_id}) or {}
+    following = db.follows.count_documents({"followerId": viewer_id, "followedId": target_id}, limit=1) > 0
+    return bool((privacy.get("profilePublic", False) or following) and privacy.get("showStats", True))
+
+
+@router.get("/users/{target_id}/created-challenges")
+def get_created_challenges(
+    target_id: str,
+    cursor: Optional[str] = Query(None),
+    limit: int = Query(10),
+    user_id: str = Depends(get_current_user),
+):
+    """M10: a profile's own challenges, newest first, paginated (same gate as Completed)."""
+    import challenge_social as social
+    db = _db()
+    if not _profile_lists_visible(db, user_id, target_id):
+        return {"challenges": [], "nextCursor": None}
+    try:
+        page = social.list_created(db, target_id, user_id, cursor=cursor, limit=limit)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable(page)
+
+
 @router.get("/users/{target_id}/completed-challenges")
 def get_completed_challenges(
     target_id: str,
@@ -336,21 +376,10 @@ def get_completed_challenges(
     private profile shows them only to followers; "showStats: false" hides them
     from others. Moderators see everything. photoRef only for the owner.
     """
-    from auth_system import is_moderator
-    from block_system import is_blocked
-
     db = _db()
     own = user_id == target_id
-    if not own and not is_moderator(db, user_id):
-        if is_blocked(db, user_id, target_id):
-            raise HTTPException(status_code=403, detail="Profile unavailable")
-        target = db.users.find_one({"userId": target_id}, {"isBanned": 1})
-        if target and target.get("isBanned"):
-            raise HTTPException(status_code=403, detail="Profile unavailable")
-        privacy = db.user_privacy.find_one({"userId": target_id}) or {}
-        following = db.follows.count_documents({"followerId": user_id, "followedId": target_id}, limit=1) > 0
-        if (not privacy.get("profilePublic", False) and not following) or not privacy.get("showStats", True):
-            return {"challenges": [], "nextCursor": None}
+    if not _profile_lists_visible(db, user_id, target_id):
+        return {"challenges": [], "nextCursor": None}
     try:
         page = cs.list_completed(db, target_id, owner_view=own, cursor=cursor, limit=limit, viewer_id=user_id)
     except cs.ChallengeError as e:
@@ -474,3 +503,45 @@ def decline_team_suggestion(team_id: str, suggestion_id: str, user_id: str = Dep
     except cs.ChallengeError as e:
         raise _http(e)
     return {"success": True}
+
+
+# ======================== LIKES, TOP CHALLENGES, CREATOR ACTIVITY (M10) ========================
+
+@router.post("/challenges/{challenge_id}/like")
+def like_challenge(challenge_id: str, user_id: str = Depends(get_current_user)):
+    """Idempotent. Not on my own challenges (403); others' must be visible to me (404)."""
+    import challenge_social as social
+    check_rate_limit(user_id, "like")
+    try:
+        return social.like(_db(), user_id, challenge_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+
+
+@router.delete("/challenges/{challenge_id}/like")
+def unlike_challenge(challenge_id: str, user_id: str = Depends(get_current_user)):
+    """Idempotent. A paid like point is taken back once (an adjustment)."""
+    import challenge_social as social
+    check_rate_limit(user_id, "like")
+    try:
+        return social.unlike(_db(), user_id, challenge_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+
+
+@router.get("/challenges/top")
+def get_top_challenges(limit: int = Query(20), user_id: str = Depends(get_current_user)):
+    """User challenges by likes, then adds (hidden, blocked and banned creators left out)."""
+    import challenge_social as social
+    try:
+        rows = social.top_challenges(_db(), user_id, limit=limit)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"challenges": rows, "count": len(rows)})
+
+
+@router.get("/me/creator-activity")
+def get_creator_activity(user_id: str = Depends(get_current_user)):
+    """Today's (UTC) likes and adds of my challenges and the creator points earned, for an in-app notice."""
+    import challenge_social as social
+    return social.creator_activity_today(_db(), user_id)
