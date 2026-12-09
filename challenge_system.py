@@ -638,6 +638,64 @@ def create_user_challenge(db, user_id: str, *, title, description, category, poi
     return challenge, instance
 
 
+USER_EDITABLE = ("title", "description", "category", "points")
+
+
+def _own_user_challenge(db, user_id: str, challenge_id: str) -> Dict:
+    challenge = db.challenges.find_one({"id": challenge_id, "scope": "user"})
+    # Someone else's (or a missing) challenge: the same 404, so ids can't be probed.
+    if not challenge or challenge.get("creatorId") != user_id:
+        raise ChallengeError(404, "Challenge not found")
+    return challenge
+
+
+def update_user_challenge(db, user_id: str, challenge_id: str, changes) -> Dict:
+    """
+    Edit my own challenge (title/description/category/points, any subset).
+    My own ACTIVE copy on my list follows; copies other people added keep the
+    values they copied, and my completed history stays as it was.
+    """
+    from datetime import datetime
+    _own_user_challenge(db, user_id, challenge_id)
+    if not isinstance(changes, dict):
+        raise ChallengeError(422, "The changes must be an object")
+    unknown = set(changes) - set(USER_EDITABLE)
+    if unknown:
+        raise ChallengeError(422, f"Unknown fields {sorted(unknown)}. Allowed: {list(USER_EDITABLE)}")
+    if not changes:
+        raise ChallengeError(400, "No fields to update")
+    for field in USER_EDITABLE:
+        if field in changes and changes[field] is None:
+            raise ChallengeError(422, f"'{field}' can't be null")
+    update = validate_challenge_fields(changes.get("title"), changes.get("description"), changes.get("category"),
+                                       changes.get("points"), partial=True)
+    now = datetime.utcnow()
+    db.challenges.update_one({"id": challenge_id}, {"$set": {**update, "updatedAt": now}})
+    mirrored = {k: v for k, v in update.items() if k in ("title", "description", "category")}
+    if "points" in update:
+        mirrored["sourcePoints"] = update["points"]       # what it is worth to others; mine stays 0
+    if mirrored:
+        db.user_challenges.update_many({"userId": user_id, "challengeId": challenge_id, "status": "active"},
+                                       {"$set": {**mirrored, "updatedAt": now}})
+    return db.challenges.find_one({"id": challenge_id})
+
+
+def delete_user_challenge(db, user_id: str, challenge_id: str) -> Dict:
+    """
+    Delete my own challenge: it leaves Community and my list (if still active);
+    a pending team suggestion of it is withdrawn. My completed copy stays in my
+    history; other people's copies and the points they earned stay; team
+    copies stay.
+    """
+    from suggestion_system import withdraw_sources
+    _own_user_challenge(db, user_id, challenge_id)
+    removed = db.user_challenges.delete_many(
+        {"userId": user_id, "challengeId": challenge_id, "status": "active"}).deleted_count
+    withdrawn = withdraw_sources(db, [challenge_id])
+    db.challenges.delete_one({"id": challenge_id, "scope": "user", "creatorId": user_id})
+    return {"removedFromList": removed, "suggestionsWithdrawn": withdrawn}
+
+
 # ======================== INSTANCES: LIST, PLAN, DELETE ========================
 
 INSTANCE_STATUSES = ("active", "completed", "all")

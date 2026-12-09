@@ -97,6 +97,28 @@ def create_challenge(payload: CreateChallengePayload, user_id: str = Depends(get
                       "instance": cs.public_instance(_db(), instance)})
 
 
+@router.patch("/challenges/{challenge_id}")
+def edit_my_challenge(challenge_id: str, changes: dict = Body(...), user_id: str = Depends(get_current_user)):
+    """Edit my own challenge. Other people's copies keep what they copied."""
+    check_rate_limit(user_id, "challenge_create")
+    try:
+        doc = cs.update_user_challenge(_db(), user_id, challenge_id, changes)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"challenge": cs.public_challenge(doc, is_added=True, attribution=cs.Attribution(_db(), user_id))})
+
+
+@router.delete("/challenges/{challenge_id}")
+def delete_my_challenge_source(challenge_id: str, user_id: str = Depends(get_current_user)):
+    """Delete my own challenge (see challenge_system.delete_user_challenge)."""
+    check_rate_limit(user_id, "challenge_create")
+    try:
+        result = cs.delete_user_challenge(_db(), user_id, challenge_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return {"success": True, **result}
+
+
 @router.post("/challenges/{challenge_id}/add")
 def add_challenge(challenge_id: str, user_id: str = Depends(get_current_user)):
     """
