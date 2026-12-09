@@ -370,7 +370,74 @@ class _Viewer:
         return False
 
 
-def public_challenge(doc: Dict, *, is_added: bool = False, admin: bool = False) -> Dict:
+DEFAULT_DISPLAY_NAME = "GreenHabit User"
+
+
+class Attribution:
+    """
+    Who made a challenge, as one viewer may see it. Only public facts: a team's
+    name, a user's display name. A creator who is blocked (either way) or banned
+    is hidden: no name, no id ("creatorHidden": true), so no profile link.
+    One instance per request (it caches lookups).
+    """
+
+    def __init__(self, db, viewer_id: Optional[str]):
+        from block_system import get_all_blocked_ids
+        self.db = db
+        self.viewer_id = viewer_id
+        self.blocked = set(get_all_blocked_ids(db, viewer_id)) if viewer_id else set()
+        self._users: Dict[str, Tuple[bool, Optional[str]]] = {}
+        self._teams: Dict[str, Optional[str]] = {}
+
+    def _user(self, user_id: str) -> Tuple[bool, Optional[str]]:
+        """(hidden, display name)"""
+        if user_id not in self._users:
+            hidden = user_id != self.viewer_id and user_id in self.blocked
+            if not hidden and user_id != self.viewer_id:
+                user = self.db.users.find_one({"userId": user_id}, {"isBanned": 1})
+                hidden = bool(user and user.get("isBanned"))
+            name = None
+            if not hidden:
+                profile = self.db.user_profiles.find_one({"userId": user_id}, {"displayName": 1}) or {}
+                name = profile.get("displayName") or DEFAULT_DISPLAY_NAME
+            self._users[user_id] = (hidden, name)
+        return self._users[user_id]
+
+    def _team(self, team_id: Optional[str]) -> Optional[str]:
+        if not team_id:
+            return None
+        if team_id not in self._teams:
+            team = self.db.teams.find_one({"id": team_id}, {"name": 1})
+            self._teams[team_id] = team.get("name") if team else None
+        return self._teams[team_id]
+
+    def fields(self, scope: Optional[str], creator_id: Optional[str], team_id: Optional[str]) -> Dict:
+        if scope == "team":
+            return {"teamName": self._team(team_id)}
+        if scope == "user":
+            if not creator_id:
+                return {"creatorName": None, "creatorHidden": True}
+            hidden, name = self._user(creator_id)
+            return {"creatorName": name, "creatorHidden": hidden}
+        return {}
+
+    def challenge(self, out: Dict) -> Dict:
+        extra = self.fields(out.get("scope"), out.get("creatorId"), out.get("teamId"))
+        out.update(extra)
+        if extra.get("creatorHidden"):
+            out["creatorId"] = None
+        return out
+
+    def instance(self, out: Dict) -> Dict:
+        extra = self.fields(out.get("sourceScope"), out.get("sourceCreatorId"), out.get("sourceTeamId"))
+        out.update(extra)
+        if extra.get("creatorHidden"):
+            out["sourceCreatorId"] = None
+        return out
+
+
+def public_challenge(doc: Dict, *, is_added: bool = False, admin: bool = False,
+                     attribution: Optional[Attribution] = None) -> Dict:
     """Client view of a challenge. seedKey is internal and never returned."""
     out = {
         "id": doc["id"],
@@ -391,6 +458,8 @@ def public_challenge(doc: Dict, *, is_added: bool = False, admin: bool = False) 
     if admin:
         out.update({"hidden": bool(doc.get("hidden")), "createdBy": doc.get("createdBy"),
                     "updatedBy": doc.get("updatedBy"), "updatedAt": doc.get("updatedAt")})
+    if attribution is not None:
+        attribution.challenge(out)
     return out
 
 
@@ -433,7 +502,8 @@ def list_challenges(db, user_id: str, *, category: Optional[str] = None, scope: 
         docs += [d for d in candidates if viewer.can_see(d)]
 
     added = added_challenge_ids(db, user_id, [d["id"] for d in docs])
-    return [public_challenge(d, is_added=d["id"] in added) for d in docs]
+    attribution = Attribution(db, user_id)
+    return [public_challenge(d, is_added=d["id"] in added, attribution=attribution) for d in docs]
 
 
 # ======================== INSTANCES: ADD ========================
@@ -582,7 +652,8 @@ def habit_progress(db, user_id: str, instance: Dict) -> Optional[int]:
     return min(count, target) if target else count
 
 
-def public_instance(db, instance: Dict, *, owner_view: bool = True) -> Dict:
+def public_instance(db, instance: Dict, *, owner_view: bool = True,
+                    attribution: Optional[Attribution] = None) -> Dict:
     out = {
         "id": instance["id"],
         "challengeId": instance["challengeId"],
@@ -609,6 +680,8 @@ def public_instance(db, instance: Dict, *, owner_view: bool = True) -> Dict:
             "completionLocalDate": instance.get("completionLocalDate"),
             "photoRef": instance.get("photoRef"),        # device-only, owner only
         })
+    # Instances are only ever returned to their owner: attribute as the owner sees it.
+    (attribution or Attribution(db, instance.get("userId"))).instance(out)
     return out
 
 
@@ -631,7 +704,8 @@ def list_instances(db, user_id: str, *, status: str = "all", date: Optional[str]
                     key=lambda i: (i.get("plannedDate") or "9999-99-99", i.get("time") or "99:99", i["addedAt"]))
     done = sorted([i for i in instances if i["status"] == "completed"],
                   key=lambda i: i.get("completedAt"), reverse=True)
-    return [public_instance(db, i) for i in active + done]
+    attribution = Attribution(db, user_id)
+    return [public_instance(db, i, attribution=attribution) for i in active + done]
 
 
 def _owned_instance(db, user_id: str, instance_id: str) -> Dict:
@@ -813,7 +887,8 @@ def list_team_challenges(db, team_id: str, user_id: str, *, include_hidden: bool
         query["hidden"] = {"$ne": True}
     docs = list(db.challenges.find(query).sort([("sortOrder", 1), ("createdAt", 1)]))
     added = added_challenge_ids(db, user_id, [d["id"] for d in docs])
-    return [public_challenge(d, is_added=d["id"] in added, admin=manager) for d in docs]
+    attribution = Attribution(db, user_id)
+    return [public_challenge(d, is_added=d["id"] in added, admin=manager, attribution=attribution) for d in docs]
 
 
 def _next_team_order(db, team_id: str) -> int:
@@ -974,7 +1049,8 @@ def suggest_challenges(db, user_id: str, *, category: Optional[str] = None, limi
     added = {d["challengeId"] for d in db.user_challenges.find({"userId": user_id}, {"challengeId": 1})}
     candidates = [d for d in db.challenges.find(query) if d["id"] not in added]
     picked = (rng or random).sample(candidates, k=min(limit, len(candidates)))
-    return [public_challenge(d) for d in picked]
+    attribution = Attribution(db, user_id)
+    return [public_challenge(d, attribution=attribution) for d in picked]
 
 
 # ======================== MODERATION ========================
@@ -1031,8 +1107,9 @@ def completed_counts_by_user(db, user_ids: Optional[Iterable[str]] = None) -> Di
         [{"$match": match}, {"$group": {"_id": "$userId", "count": {"$sum": 1}}}])}
 
 
-def completed_entry(instance: Dict, *, owner_view: bool) -> Dict:
-    """One row of a profile's completed-challenges list."""
+def completed_entry(instance: Dict, *, owner_view: bool,
+                    attribution: Optional[Attribution] = None) -> Dict:
+    """One row of a profile's completed-challenges list (with who made the challenge)."""
     entry = {
         "id": instance["id"],
         "challengeId": instance["challengeId"],
@@ -1041,9 +1118,14 @@ def completed_entry(instance: Dict, *, owner_view: bool) -> Dict:
         "pointsEarned": int(instance.get("pointsAwarded") or 0),
         "completedAt": instance.get("completedAt"),
         "completionLocalDate": instance.get("completionLocalDate"),
+        "sourceScope": instance.get("sourceScope"),
+        "sourceCreatorId": instance.get("sourceCreatorId"),
+        "sourceTeamId": instance.get("sourceTeamId"),
     }
     if owner_view:
         entry["photoRef"] = instance.get("photoRef")     # device-only, owner only
+    if attribution is not None:
+        attribution.instance(entry)
     return entry
 
 
@@ -1052,7 +1134,7 @@ COMPLETED_PAGE_MAX = 50
 
 
 def list_completed(db, user_id: str, *, owner_view: bool, cursor: Optional[str] = None,
-                   limit: int = COMPLETED_PAGE_DEFAULT) -> Dict:
+                   limit: int = COMPLETED_PAGE_DEFAULT, viewer_id: Optional[str] = None) -> Dict:
     """
     Completed challenges, newest first, keyset-paginated on (completedAt, id).
     Instances of hidden challenges are left out. Returns {"challenges", "nextCursor"}.
@@ -1076,7 +1158,10 @@ def list_completed(db, user_id: str, *, owner_view: bool, cursor: Optional[str] 
         rows = rows[:limit]
         last = rows[-1]
         next_cursor = base64.urlsafe_b64encode(f"{last['completedAt'].isoformat()}|{last['id']}".encode()).decode()
-    return {"challenges": [completed_entry(r, owner_view=owner_view) for r in rows], "nextCursor": next_cursor}
+    # Who made each challenge, as the viewer (default: the owner) may see it.
+    attribution = Attribution(db, viewer_id or user_id)
+    return {"challenges": [completed_entry(r, owner_view=owner_view, attribution=attribution) for r in rows],
+            "nextCursor": next_cursor}
 
 
 def calendar_challenge_counts(db, user_id: str, year: int, month: int) -> List[Dict]:

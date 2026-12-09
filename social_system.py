@@ -395,7 +395,7 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
     # First page of completed challenges (the rest: GET /users/{id}/completed-challenges)
     completed_page = {"challenges": [], "nextCursor": None}
     if show_stats:
-        completed_page = list_completed(db, user_id, owner_view=(viewer_id == user_id))
+        completed_page = list_completed(db, user_id, owner_view=(viewer_id == user_id), viewer_id=viewer_id)
         for entry in completed_page["challenges"]:
             if isinstance(entry.get("completedAt"), datetime):
                 entry["completedAt"] = entry["completedAt"].replace(microsecond=0).isoformat() + "Z"

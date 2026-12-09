@@ -92,7 +92,8 @@ def create_challenge(payload: CreateChallengePayload, user_id: str = Depends(get
             category=payload.category, points=payload.points, template_id=payload.templateId)
     except cs.ChallengeError as e:
         raise _http(e)
-    return _jsonable({"challenge": cs.public_challenge(challenge, is_added=True),
+    return _jsonable({"challenge": cs.public_challenge(challenge, is_added=True,
+                                                       attribution=cs.Attribution(_db(), user_id)),
                       "instance": cs.public_instance(_db(), instance)})
 
 
@@ -240,7 +241,7 @@ def create_team_challenge(team_id: str, payload: TeamChallengePayload, user_id: 
                                        points=payload.points)
     except cs.ChallengeError as e:
         raise _http(e)
-    return _jsonable({"challenge": cs.public_challenge(doc, admin=True)})
+    return _jsonable({"challenge": cs.public_challenge(doc, admin=True, attribution=cs.Attribution(_db(), user_id))})
 
 
 @router.patch("/teams/{team_id}/challenges/{challenge_id}")
@@ -256,7 +257,7 @@ def update_team_challenge(
         doc = cs.update_team_challenge(_db(), team_id, user_id, challenge_id, changes)
     except cs.ChallengeError as e:
         raise _http(e)
-    return _jsonable({"challenge": cs.public_challenge(doc, admin=True)})
+    return _jsonable({"challenge": cs.public_challenge(doc, admin=True, attribution=cs.Attribution(_db(), user_id))})
 
 
 class ReorderPayload(BaseModel):
@@ -326,7 +327,7 @@ def get_completed_challenges(
         if (not privacy.get("profilePublic", False) and not following) or not privacy.get("showStats", True):
             return {"challenges": [], "nextCursor": None}
     try:
-        page = cs.list_completed(db, target_id, owner_view=own, cursor=cursor, limit=limit)
+        page = cs.list_completed(db, target_id, owner_view=own, cursor=cursor, limit=limit, viewer_id=user_id)
     except cs.ChallengeError as e:
         raise _http(e)
     return _jsonable(page)
