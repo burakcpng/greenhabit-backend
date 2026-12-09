@@ -3431,7 +3431,8 @@ async def apple_app_site_association():
                     "appIDs": ["9264X3737M.burakcpng.GreenHabit"],
                     "components": [
                         {"/": "/share/*", "comment": "Task Sharing"},
-                        {"/": "/user/*",  "comment": "User Profile (Moderation)"}
+                        {"/": "/user/*",  "comment": "User Profile (Moderation)"},
+                        {"/": "/join/*",  "comment": "Team join code (v2)"}
                     ]
                 }
             ]
@@ -3593,6 +3594,83 @@ def _share_status_page(status: int) -> HTMLResponse:
 
 def _share_not_found_page() -> HTMLResponse:
     return _share_status_page(404)
+
+
+# ======================== TEAM JOIN LINK (v2 M7) ========================
+# https://<backend>/join/<CODE>: with the app installed, iOS opens it through the
+# Universal Link (AASA above). Otherwise this page shows the code to type in the
+# app and an App Store link. It never looks the code up: the page is the same
+# for valid and unknown codes, so it can't be used to probe codes. Only the
+# normalized code (fixed alphabet) is put in the HTML.
+
+_DEFAULT_APP_STORE_ID = "6758354350"
+
+_JOIN_PAGE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex">
+    <title>Join a team • GreenHabit</title>
+    <meta property="og:title" content="Join my team on GreenHabit">
+    __SMART_BANNER__
+    <style>
+        body { margin: 0; padding: 40px 20px; min-height: 100vh; box-sizing: border-box; display: flex;
+               flex-direction: column; align-items: center; justify-content: center; text-align: center;
+               background: #0b1c2d; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+        main { width: 100%; max-width: 400px; }
+        p { color: rgba(255,255,255,0.65); line-height: 1.5; }
+        .code { font: 600 34px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 4px;
+                background: rgba(255,255,255,0.08); border-radius: 16px; padding: 18px 12px; margin: 24px 0;
+                user-select: all; -webkit-user-select: all; }
+        .btn { display: block; padding: 16px; border-radius: 16px; font-size: 17px; font-weight: 600;
+               text-decoration: none; margin-bottom: 14px; }
+        .primary { background: #00E676; color: #0b1c2d; }
+        .secondary { background: rgba(255,255,255,0.1); color: #fff; }
+    </style>
+</head>
+<body>
+<main>
+    <div style="font-size: 64px">🌿</div>
+    <h1>Join a team on GreenHabit</h1>
+    <p>Open GreenHabit, go to the Team tab and enter this code:</p>
+    <div class="code" aria-label="Join code __CODE_SPOKEN__">__CODE_DISPLAY__</div>
+    <a class="btn primary" href="greenhabit://join/__CODE__">Open in GreenHabit</a>
+    <a class="btn secondary" href="__APP_STORE_URL__">Download on the App Store</a>
+    <p>Don't have the app yet? Install it, sign in, then enter the code.</p>
+</main>
+</body>
+</html>
+"""
+
+
+def _join_page_html(code: str) -> str:
+    """The page for a normalized code (A–Z and 2–9 only, so nothing to escape)."""
+    from html import escape as _esc
+    app_store_id = os.getenv("APP_STORE_ID", "").strip() or _DEFAULT_APP_STORE_ID
+    if not app_store_id.isdigit():
+        app_store_id = _DEFAULT_APP_STORE_ID
+    store_url = f"https://apps.apple.com/app/id{app_store_id}"
+    universal = f"https://greenhabit-backend.onrender.com/join/{code}"
+    banner = f'<meta name="apple-itunes-app" content="app-id={app_store_id}, app-argument={_esc(universal, quote=True)}">'
+    return (_JOIN_PAGE_HTML
+            .replace("__SMART_BANNER__", banner)
+            .replace("__CODE_DISPLAY__", f"{code[:4]}-{code[4:]}")
+            .replace("__CODE_SPOKEN__", " ".join(code))
+            .replace("__CODE__", code)
+            .replace("__APP_STORE_URL__", store_url))
+
+
+@app.get("/join/{raw_code}", response_class=HTMLResponse)
+def team_join_landing_page(raw_code: str):
+    """Fallback page for a team join link opened outside the app."""
+    from team_system import normalize_join_code
+    code = normalize_join_code(raw_code)
+    if not code:
+        return _share_not_found_page()
+    headers = dict(_SHARE_PAGE_HEADERS)
+    headers["Cache-Control"] = "no-store"        # a code can be regenerated or disabled
+    return HTMLResponse(content=_join_page_html(code), headers=headers)
 
 
 @app.get("/share/{share_id}", response_class=HTMLResponse)

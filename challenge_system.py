@@ -14,6 +14,7 @@ This module holds the shared rules: the fixed category list, field limits and
 validation (used by tasks, habits and shares too), and seed-file validation.
 """
 
+import re
 from typing import Dict, Iterable, List, Optional, Tuple
 
 # ======================== CATEGORIES ========================
@@ -961,19 +962,57 @@ def reorder_team_challenges(db, team_id: str, actor_id: str, ordered_ids) -> Lis
     return list_team_challenges(db, team_id, actor_id, include_hidden=True)
 
 
+_NUMBERED_KEY = re.compile(r"^(.*?)(\d+)$")
+AUTO_KEY_PREFIX = "T"
+
+
+def next_numbered_keys(existing: Iterable, count: int) -> List[str]:
+    """
+    `count` new keys continuing from the highest numbered key ("M32" -> "M33",
+    "M34", ...). The prefix is the one of that highest key; with no numbered
+    key yet: T1, T2, ...
+    """
+    best_prefix, best_number = AUTO_KEY_PREFIX, 0
+    for key in existing:
+        match = _NUMBERED_KEY.match(key) if isinstance(key, str) else None
+        if match and int(match.group(2)) > best_number:
+            best_prefix, best_number = match.group(1), int(match.group(2))
+    return [f"{best_prefix}{best_number + i}" for i in range(1, count + 1)]
+
+
+def _assign_missing_keys(db, team_id: str, entries) -> None:
+    """Entries pasted without a key get the team's next numbered keys (in place)."""
+    if not isinstance(entries, list):
+        return
+    missing = [e for e in entries if isinstance(e, dict) and e.get("key") is None]
+    if not missing:
+        return
+    taken = [d.get("seedKey") for d in db.challenges.find(
+        {"scope": "team", "teamId": team_id, "seedKey": {"$exists": True}}, {"seedKey": 1})]
+    taken += [e.get("key") for e in entries if isinstance(e, dict)]
+    for entry, key in zip(missing, next_numbered_keys(taken, len(missing))):
+        entry["key"] = key
+
+
 def bulk_create_team_challenges(db, team_id: str, actor_id: str, body, *, dry_run: bool = False) -> Dict:
     """
     Create up to BULK_MAX team challenges from seed-format entries, all or nothing.
     Accepts {"challenges": [...]} or a whole seed document (version/categories/challenges).
     Keys are stored as seedKey (scoped to this team), so a later seed-script run updates them.
-    A key that already exists in this team is an error (bulk only creates).
-    Returns {"valid", "errors", "count", "created": [ids]} (created is empty on dry runs).
+    An entry without a key gets the team's next numbered key (after the highest
+    existing one, e.g. M32 -> M33). A key that already exists in this team is
+    an error (bulk only creates).
+    Returns {"valid", "errors", "count", "created": [ids], "keys": [per entry]}
+    (created is empty on dry runs).
     """
     from datetime import datetime
     _require_manager(db, team_id, actor_id)
     if not isinstance(body, dict):
-        return {"valid": False, "errors": ["the body must be a JSON object"], "count": 0, "created": []}
+        return {"valid": False, "errors": ["the body must be a JSON object"], "count": 0, "created": [], "keys": []}
     entries = body.get("challenges")
+    if isinstance(entries, list) and len(entries) <= BULK_MAX:
+        _assign_missing_keys(db, team_id, entries)
+    keys = [e.get("key") if isinstance(e, dict) else None for e in entries] if isinstance(entries, list) else []
     errors = validate_seed_document({k: v for k, v in body.items() if k in ("version", "categories", "challenges")})
     if isinstance(entries, list) and len(entries) > BULK_MAX:
         errors.append(f"at most {BULK_MAX} challenges per request (got {len(entries)})")
@@ -985,7 +1024,7 @@ def bulk_create_team_challenges(db, team_id: str, actor_id: str, body, *, dry_ru
         errors += [f"{key}: this key already exists in the team" for key in keys if key in taken]
     count = len(entries) if isinstance(entries, list) else 0
     if errors or dry_run:
-        return {"valid": not errors, "errors": errors, "count": count, "created": []}
+        return {"valid": not errors, "errors": errors, "count": count, "created": [], "keys": keys}
 
     now = datetime.utcnow()
     order = _next_team_order(db, team_id)
@@ -1000,7 +1039,7 @@ def bulk_create_team_challenges(db, team_id: str, actor_id: str, body, *, dry_ru
         # All or nothing: remove whatever part of this batch got in (e.g. a concurrent duplicate key).
         db.challenges.delete_many({"id": {"$in": [d["id"] for d in docs]}})
         raise ChallengeError(409, "The challenges could not be saved; nothing was created. Please try again.")
-    return {"valid": True, "errors": [], "count": len(docs), "created": [d["id"] for d in docs]}
+    return {"valid": True, "errors": [], "count": len(docs), "created": [d["id"] for d in docs], "keys": keys}
 
 
 # ======================== TEAM CLEANUP ========================

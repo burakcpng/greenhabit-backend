@@ -238,7 +238,8 @@ class TestBulk:
     def test_dry_run_reports_without_writing(self, db, client, team):
         response = self.bulk(client, team, {"challenges": entries(5)}, dry=True)
         assert response.status_code == 200
-        assert response.json() == {"valid": True, "errors": [], "count": 5, "created": []}
+        assert response.json() == {"valid": True, "errors": [], "count": 5, "created": [],
+                                   "keys": ["M1", "M2", "M3", "M4", "M5"]}
         assert db.challenges.count_documents({"scope": "team"}) == 0
 
     def test_dry_run_with_problems_is_422_with_the_report(self, db, client, team):
@@ -297,6 +298,31 @@ class TestBulk:
         response = self.bulk(client, team, {"challenges": entries(5)})
         assert response.status_code == 409
         assert db.challenges.count_documents({"scope": "team"}) == 0
+
+    def test_entries_without_a_key_continue_from_the_highest_key(self, db, client, team):
+        self.bulk(client, team, {"challenges": entries(32)})
+        pasted = [{k: v for k, v in e.items() if k != "key"} for e in entries(2, prefix="x")]
+        dry = self.bulk(client, team, {"challenges": pasted}, dry=True)
+        assert dry.status_code == 200 and dry.json()["keys"] == ["M33", "M34"], "shown before saving"
+        assert self.bulk(client, team, {"challenges": pasted}).json()["keys"] == ["M33", "M34"]
+        keys = {d["seedKey"] for d in db.challenges.find({"teamId": team["id"]})}
+        assert {"M32", "M33", "M34"} <= keys
+
+    def test_auto_keys_skip_keys_given_in_the_same_paste(self, client, team):
+        mixed = [dict(entries(1)[0], key="M7")] + [{k: v for k, v in e.items() if k != "key"} for e in entries(2)]
+        assert self.bulk(client, team, {"challenges": mixed}, dry=True).json()["keys"] == ["M7", "M8", "M9"]
+
+    def test_a_team_without_numbered_keys_starts_at_t1(self, client, team):
+        create(client, team, title="Made by hand")       # no key at all
+        pasted = [{k: v for k, v in e.items() if k != "key"} for e in entries(2)]
+        assert self.bulk(client, team, {"challenges": pasted}, dry=True).json()["keys"] == ["T1", "T2"]
+
+    def test_errors_of_a_pasted_entry_name_its_position(self, client, team):
+        pasted = [{k: v for k, v in e.items() if k != "key"} for e in entries(3)]
+        pasted[2]["points"] = 0
+        detail = self.bulk(client, team, {"challenges": pasted}, dry=True).json()["detail"]
+        assert detail["errors"] == ["challenges[2] (T3): 'points' must be an integer 1-10, got 0"]
+        assert detail["keys"] == ["T1", "T2", "T3"]
 
     def test_member_cannot_bulk(self, client, team):
         assert self.bulk(client, team, {"challenges": entries(1)}, as_role="member").status_code == 403
