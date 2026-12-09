@@ -54,6 +54,7 @@ def test_edit_my_challenge_and_my_active_copy(world):
     assert response.json()["challenge"]["points"] == 8
     mine = my_list(world)[world["cid"]]
     assert mine["title"] == "Swim to the island" and mine["points"] == 0, "still no points for my own"
+    assert mine["sourcePoints"] == 8, "the form can show the challenge's points"
     theirs = my_list(world, "other")[world["cid"]]
     assert theirs["title"] == "Swim the lake", "copies keep what they copied"
 

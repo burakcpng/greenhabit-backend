@@ -738,6 +738,7 @@ def public_instance(db, instance: Dict, *, owner_view: bool = True,
         "description": instance.get("description", ""),
         "category": instance.get("category", DEFAULT_CATEGORY),
         "points": instance.get("points", 0),
+        "sourcePoints": instance.get("sourcePoints"),     # the challenge's own points (editing my own)
         "status": instance.get("status"),
         "addedAt": instance.get("addedAt"),
         "completedAt": instance.get("completedAt"),
