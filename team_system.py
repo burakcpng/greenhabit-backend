@@ -797,10 +797,6 @@ def get_team_stats(db, team_id: str) -> Dict:
         "memberCount": team["memberCount"],
         "totalPoints": total_points,
         "challengesCompleted": challenges_completed,
-        # Legacy fields for app 1.4 (its TeamStats requires them; v2 ignores
-        # them). Remove once 1.4 is no longer in use (docs/release-2.0.md).
-        "tasksCompleted": challenges_completed,
-        "co2Saved": 0.0,
     }
 
 
