@@ -578,6 +578,9 @@ def get_global_ranking(db, limit: int = 50, viewer_id: Optional[str] = None) -> 
             "displayName": profile.get("displayName"),
             "points": points,
             "challengesCompleted": completed.get(user_id, 0),
+            # Legacy name for app 1.4 (its ranking row requires it; v2 ignores it).
+            # Remove once 1.4 is no longer in use (docs/release-2.0.md).
+            "tasksCompleted": completed.get(user_id, 0),
             "streak": calculate_streak(db, user_id)["currentStreak"],
             "level": level_for(points),
         })
