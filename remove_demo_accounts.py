@@ -27,6 +27,7 @@ def delete_account(db, email: str) -> bool:
     tasks_deleted = db.tasks.delete_many({"userId": user_id}).deleted_count
     db.user_challenges.delete_many({"userId": user_id})
     db.points_ledger.delete_many({"userId": user_id})
+    db.user_badges.delete_many({"userId": user_id})
     delete_user_social(db, user_id)                    # their likes/adds (counters drop) and those on their challenges
     withdraw_sources(db, own)
     delete_user_suggestions(db, user_id)

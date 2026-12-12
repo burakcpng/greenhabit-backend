@@ -35,6 +35,8 @@ def new_db():
         challenge_social.ensure_social_indexes(database)
         import suggestion_system
         suggestion_system.ensure_suggestion_indexes(database)
+        import badge_system
+        badge_system.ensure_badge_indexes(database)
     except ImportError:
         pass
     return database

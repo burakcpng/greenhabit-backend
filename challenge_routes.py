@@ -184,11 +184,11 @@ def complete_my_challenge(
 ):
     """
     One-time, self-declared completion. Points (0 for your own challenge) go to
-    the ledger; the day counts for the activity streak; achievements are checked.
+    the ledger; the day counts for the activity streak; badges are checked.
     """
     import points_ledger
     from habit_system import resolve_tz
-    from rewards_system import check_new_achievements
+    import badge_system
     from streak_system import InvalidCompletionError, record_completion, safe_streak_fallback
 
     check_rate_limit(user_id, "challenge_complete")
@@ -209,7 +209,7 @@ def complete_my_challenge(
         print(f"⚠️ Streak validation warning (non-blocking): {e}")
         streak_info = safe_streak_fallback(db, user_id)
 
-    new_achievements = check_new_achievements(db, user_id, streak_info.get("currentStreak", 0), tz_id or "UTC")
+    new_badges = badge_system.check(db, user_id)
     total = points_ledger.total_points(db, user_id)
     return _jsonable({
         "instance": cs.public_instance(db, instance),
@@ -217,7 +217,8 @@ def complete_my_challenge(
         "totalPoints": total,
         "level": points_ledger.level_for(total),
         "streakInfo": streak_info,
-        "newAchievements": new_achievements,
+        "streakMilestone": badge_system.streak_milestone(streak_info),
+        "newBadges": new_badges,
     })
 
 

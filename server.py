@@ -977,11 +977,11 @@ def update_task(
             response["detached"] = True
             response["originHabitId"] = detach_habit_id
 
-        # If completing task: streak day and achievements (v2: tasks and habits give no points)
+        # If completing task: streak day and badges (v2: tasks and habits give no points)
         if is_completing_task and result.modified_count > 0:
             from streak_system import record_completion, InvalidCompletionError, safe_streak_fallback
-            from rewards_system import check_new_achievements
-            
+            import badge_system
+
             # ✅ Streak v3: Record completion with timezone safety
             local_date = payload.completionLocalDate or task.get("date", date.today().isoformat())
             tz_id = payload.timezoneIdentifier or "UTC"
@@ -993,10 +993,9 @@ def update_task(
                 # ✅ v3 FIX: Return STORED streak, never hardcode 0
                 streak_info = safe_streak_fallback(db, user_id)
             
-            # Check for new achievements (streak-based ones can unlock from tasks too)
-            new_achievements = check_new_achievements(db, user_id, streak_info.get("currentStreak", 0), tz_id)
-
-            response["newAchievements"] = new_achievements
+            # Badges: the streak ones can unlock from tasks too.
+            response["newBadges"] = badge_system.check(db, user_id)
+            response["streakMilestone"] = badge_system.streak_milestone(streak_info)
             response["streakInfo"] = streak_info
             response["celebration"] = True  # Frontend trigger
             
@@ -1383,6 +1382,8 @@ def startup_event():
             ensure_ledger_indexes(db)
             ensure_suggestion_indexes(db)
             ensure_social_indexes(db)
+            from badge_system import ensure_badge_indexes
+            ensure_badge_indexes(db)
         except Exception as challenge_idx_err:
             print(f"❌ Challenge index creation failed: {challenge_idx_err}")
 
@@ -1434,34 +1435,17 @@ def get_profile(user_id: str = Depends(get_current_user)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch profile: {str(e)}")
 
+@api.get("/badges")
+def get_badges(user_id: str = Depends(get_current_user)):
+    """Every badge with progress (current / target) and unlock dates; unlocks what is due."""
+    import badge_system
+    return badge_system.list_badges(get_db(), user_id)
+
+
 @api.get("/achievements")
 def get_achievements(user_id: str = Depends(get_current_user)):
-    """Get all achievements with unlock status"""
-    try:
-        db = get_db()
-        # user_id provided by Depends
-        
-        from rewards_system import ACHIEVEMENTS, get_user_profile
-        
-        profile = get_user_profile(db, user_id)
-        unlocked = set(profile.get("unlockedAchievements", []))
-        
-        achievements_list = []
-        for achievement_id, achievement in ACHIEVEMENTS.items():
-            achievements_list.append({
-                **achievement,
-                "unlocked": achievement_id in unlocked
-            })
-        
-        return {
-            "achievements": achievements_list,
-            "totalUnlocked": len(unlocked),
-            "totalAvailable": len(ACHIEVEMENTS)
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch achievements: {str(e)}")
+    """v2: the badges (the 19 old achievements are gone)."""
+    return get_badges(user_id)
 
 @api.get("/streak")
 def get_streak(
@@ -1595,6 +1579,8 @@ def _perform_full_deletion(user_id: str):
         delete_user_social(db, user_id)          # M10: their likes/adds (counters drop), and those on their challenges
         withdraw_sources(db, [d["id"] for d in db.challenges.find({"scope": "user", "creatorId": user_id}, {"id": 1})])
         delete_user_suggestions(db, user_id)
+        from badge_system import delete_user_badges
+        delete_user_badges(db, user_id)
         own_challenges_result = db.challenges.delete_many({"scope": "user", "creatorId": user_id})
         db.user_challenges.update_many({"sourceCreatorId": user_id}, {"$set": {"sourceCreatorId": None}})
         db.points_ledger.update_many({"refs.sourceCreatorId": user_id}, {"$set": {"refs.sourceCreatorId": None}})

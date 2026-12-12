@@ -210,6 +210,8 @@ def accept(db, team_id: str, actor_id: str, suggestion_id: str, changes: Optiona
             {"id": doc["id"]}, {"$set": {"status": "pending", "decidedAt": None, "decidedBy": None}})
         raise
     db.team_challenge_suggestions.update_one({"id": doc["id"]}, {"$set": {"teamChallengeId": challenge["id"]}})
+    import badge_system
+    badge_system.safe_check(db, doc["suggesterId"])            # "Idea Maker" for the suggester
     return challenge, doc["suggesterId"]
 
 

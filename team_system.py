@@ -179,7 +179,9 @@ def create_team(db, creator_id: str, team_name: str, description: str = "", icon
         "joinedAt": datetime.utcnow()
     }
     db.team_members.insert_one(member_doc)
-    
+    import badge_system
+    badge_system.safe_check(db, creator_id)                    # "Team Player"
+
     # Send invitations to selected friends
     invitations_sent = 0
     if invited_user_ids:
@@ -575,7 +577,9 @@ def accept_invitation(db, invitation_id: str, user_id: str) -> Dict:
         "joinedAt": datetime.utcnow()
     }
     db.team_members.insert_one(member_doc)
-    
+    import badge_system
+    badge_system.safe_check(db, user_id)                       # "Team Player"
+
     # Update member count
     db.teams.update_one(
         {"id": invitation["teamId"]},
@@ -1123,6 +1127,8 @@ def join_team_with_code(db, user_id: str, raw_code) -> Dict:
     except DuplicateKeyError:              # joined another team concurrently
         raise HTTPException(status_code=409, detail="You are already in a team")
     db.teams.update_one({"id": team["id"]}, {"$inc": {"memberCount": 1}, "$set": {"updatedAt": datetime.utcnow()}})
+    import badge_system
+    badge_system.safe_check(db, user_id)                       # "Team Player"
     # A pending invitation to this team is now moot.
     db.team_invitations.update_many({"teamId": team["id"], "inviteeId": user_id, "status": "pending"},
                                     {"$set": {"status": "accepted", "updatedAt": datetime.utcnow()}})

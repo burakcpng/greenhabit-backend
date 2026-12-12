@@ -24,7 +24,6 @@ import notification_system
 import server
 import telegram_notifications
 from auth_system import get_current_user
-from rewards_system import check_new_achievements
 
 WEBHOOK = "/api/telegram/webhook"
 SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
@@ -367,37 +366,7 @@ class TestTelegramWebhook:
         assert db.users.find_one({"userId": "bad-user"})["isBanned"] is True
 
 
-# ======================== FIXED ACHIEVEMENTS ========================
-
-class TestFixedAchievements:
-    def unlocked_ids(self, db, uid):
-        return {a["id"] for a in check_new_achievements(db, uid, 0)}
-
-    def test_social_butterfly_counts_team_invitations(self, db, user_id):
-        add_profile(db, user_id)
-        for n in range(4):
-            db.team_invitations.insert_one({"id": f"inv-{n}", "inviterId": user_id, "inviteeId": f"u{n}",
-                                            "status": "pending", "createdAt": datetime.utcnow()})
-        db.team_invitations.insert_one({"id": "other", "inviterId": "someone-else", "inviteeId": user_id})
-        assert "social_butterfly" not in self.unlocked_ids(db, user_id)
-
-        db.team_invitations.insert_one({"id": "inv-5", "inviterId": user_id, "inviteeId": "u5",
-                                        "status": "rejected", "createdAt": datetime.utcnow()})
-        assert "social_butterfly" in self.unlocked_ids(db, user_id)
-
-    def test_team_player_checks_team_members(self, db, user_id):
-        add_profile(db, user_id)
-        db.team_members.insert_one({"teamId": "t1", "userId": "someone-else", "role": "member"})
-        assert "team_player" not in self.unlocked_ids(db, user_id)
-
-        db.team_members.insert_one({"teamId": "t1", "userId": user_id, "role": "member"})
-        assert "team_player" in self.unlocked_ids(db, user_id)
-
-    def test_joining_through_the_real_flow_unlocks_team_player(self, db, user_id):
-        import team_system
-        add_profile(db, user_id)
-        team_system.create_team(db, user_id, "Volunteers")
-        assert "team_player" in self.unlocked_ids(db, user_id)
+# (The fixed v1 achievements are gone: badges, tests/test_badges.py.)
 
 
 # ======================== RESET SCRIPT ========================

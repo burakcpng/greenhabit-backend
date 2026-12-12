@@ -195,20 +195,15 @@ class TestCompletionDetails:
         assert db.habit_completions.count_documents({"userId": user_id,
                                                       "completion_local_date": user_today("UTC").isoformat()}) == 1
 
-    def test_achievements_unlock_but_give_no_points(self, db, client, user_id):
-        inst = add(client, catalog(db, "G1")["id"])
+    def test_badges_unlock_but_give_no_points(self, db, client, user_id):
+        g1 = catalog(db, "G1")
+        inst = add(client, g1["id"])
         body = complete(client, inst["id"]).json()
-        assert "first_task" in [a["id"] for a in body["newAchievements"]]
-        assert body["totalPoints"] == catalog(db, "G1")["points"]         # achievement points not added
-        assert "first_task" in db.user_profiles.find_one({"userId": user_id})["unlockedAchievements"]
-
-    def test_old_category_achievements_stay_locked(self, db, client, user_id):
-        for n in range(1, 9):     # every category, 8 completions
-            inst = add(client, db.challenges.find_one({"category": cs.CHALLENGE_CATEGORIES[n - 1][0]})["id"])
-            complete(client, inst["id"])
-        unlocked = set(db.user_profiles.find_one({"userId": user_id})["unlockedAchievements"])
-        assert not unlocked & {"eco_generalist", "energy_specialist", "water_specialist",
-                               "waste_specialist", "transport_specialist"}
+        ids = [b["id"] for b in body["newBadges"]]
+        assert "first_challenge" in ids and f"cat_{g1['category']}_bronze" in ids
+        assert body["totalPoints"] == g1["points"]                      # badges add no points
+        assert db.user_badges.count_documents({"userId": user_id}) == len(ids)
+        assert "newAchievements" not in body
 
     def test_empty_body_is_fine(self, db, client):
         inst = add(client, catalog(db, "G5")["id"])

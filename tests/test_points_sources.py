@@ -107,7 +107,8 @@ class TestAchievementsGiveNothing:
         doc = db.challenges.find_one({"seedKey": "G1"})
         inst = client.post(f"/api/challenges/{doc['id']}/add").json()["instance"]
         body = client.post(f"/api/me/challenges/{inst['id']}/complete").json()
-        assert "first_task" in [a["id"] for a in body["newAchievements"]]
+        assert "first_challenge" in [b["id"] for b in body["newBadges"]]
         assert body["totalPoints"] == doc["points"] == points_ledger.total_points(db, user_id)
         assert client.get("/api/achievements").status_code == 200
+        assert client.get("/api/badges").status_code == 200
         assert points_ledger.total_points(db, user_id) == doc["points"]

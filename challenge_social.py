@@ -168,6 +168,8 @@ def like(db, user_id: str, challenge_id: str, now: Optional[datetime] = None) ->
         return _like_state(db, challenge_id, True)   # already liked: nothing changes
     db.challenges.update_one({"id": challenge_id}, {"$inc": {"likeCount": 1}})
     maybe_reward(db, kind="like", challenge=challenge, actor_id=user_id, now=moment)
+    import badge_system
+    badge_system.safe_check(db, challenge["creatorId"])        # "Crowd Favorite" for the creator
     return _like_state(db, challenge_id, True)
 
 

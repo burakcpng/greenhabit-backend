@@ -55,6 +55,7 @@ WIPE_COLLECTIONS = [
     "team_task_shares",
     "user_challenges",      # v2: everyone's challenge lists
     "points_ledger",        # v2: all points
+    "user_badges",          # v2: badges (old unlocks are dropped)
 ]
 
 # v2: only user-created challenges are user data; catalog and team challenges stay.

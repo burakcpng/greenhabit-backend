@@ -320,7 +320,8 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
     If viewer_id is provided, include isFollowing status
     If as_public is True, always return "friend view" (only earned achievements)
     """
-    from rewards_system import calculate_streak, get_user_profile, ACHIEVEMENTS
+    from rewards_system import calculate_streak, get_user_profile
+    import badge_system
     
     # Get base profile
     profile = db.user_profiles.find_one({"userId": user_id})
@@ -341,29 +342,9 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
     follower_count = db.follows.count_documents({"followedId": user_id})
     following_count = db.follows.count_documents({"followerId": user_id})
     
-    # Get unlocked achievements with details
-    unlocked_ids = set(profile.get("unlockedAchievements", []))
-    
-    # For own profile (settings): show ALL achievements with unlock status (progress tracking)
-    # For public view (as_public=True) or viewing other users: show ONLY earned achievements
-    if not as_public and (viewer_id == user_id or viewer_id is None):
-        # Own profile (settings) - show all for progress tracking
-        achievements = []
-        for ach_id, ach in ACHIEVEMENTS.items():
-            achievements.append({
-                **ach,
-                "unlocked": ach_id in unlocked_ids
-            })
-    else:
-        # Public view / Friend's profile - only show earned achievements
-        achievements = []
-        for ach_id, ach in ACHIEVEMENTS.items():
-            if ach_id in unlocked_ids:
-                achievements.append({
-                    **ach,
-                    "unlocked": True  # Always true for earned
-                })
-    
+    # v2 badges: the unlocked ones ({id, unlockedAt}); the app has their details.
+    badges = badge_system.public_unlocked(db, user_id)
+
     # Calculate level (100 points per level)
     level = level_for(eco_score)
     
@@ -415,7 +396,8 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
         "currentStreak": streak_info["currentStreak"] if show_stats else 0,
         "longestStreak": streak_info["longestStreak"] if show_stats else 0,
         "rank": None,  # Will be filled by ranking endpoint
-        "achievements": achievements if (privacy.get("showAchievements", True) or viewer_id == user_id) else [],
+        "achievements": [],     # v2: replaced by badges
+        "badges": badges if (privacy.get("showAchievements", True) or viewer_id == user_id) else [],
         "completedChallenges": completed_page["challenges"],
         "completedChallengesNextCursor": completed_page["nextCursor"],
         "manualTasks": manual_tasks,  # User-created tasks for profile discovery
