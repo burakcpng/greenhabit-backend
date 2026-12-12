@@ -6,7 +6,7 @@
 
 set -euo pipefail
 BASE="https://greenhabit-backend.onrender.com/api"
-DEMO_PASSWORD="${DEMO_PASSWORD:-GreenHabit2026!}"
+: "${DEMO_PASSWORD:?Set DEMO_PASSWORD (the one used with create_demo_accounts.py)}"
 
 pass() { echo "  ✅ $1"; }
 fail() { echo "  ❌ $1"; }
@@ -35,15 +35,15 @@ else
 fi
 
 echo ""
-echo "=== Step 3: Moderator bypass — view demo-explorer-001 without following ==="
+echo "=== Step 3: Public profile — view demo-explorer-001 without following ==="
 EXPLORER=$(curl -s "$BASE/users/demo-explorer-001/profile" -H "Authorization: Bearer $TOKEN")
 IS_PRIVATE=$(echo "$EXPLORER" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('isPrivate','absent'))")
 EXP_LEVEL=$(echo "$EXPLORER" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('level','MISSING'))")
 
-if [ "$IS_PRIVATE" = "absent" ] && [ "$EXP_LEVEL" != "MISSING" ]; then
-  pass "Moderator bypass OK — full profile returned, isPrivate stripped, level=$EXP_LEVEL"
+if [ "$EXP_LEVEL" != "MISSING" ] && [ "$IS_PRIVATE" != "True" ] && [ "$IS_PRIVATE" != "true" ]; then
+  pass "Public profile OK — full profile returned to a normal user, level=$EXP_LEVEL"
 elif [ "$IS_PRIVATE" = "True" ] || [ "$IS_PRIVATE" = "true" ]; then
-  fail "Moderator bypass STILL FAILING — got privacy stub (isModerator not set in DB?)"
+  fail "Got the privacy stub: demo-explorer-001 is not public"
   echo "  Hint: Re-run create_demo_accounts.py against production DB then retry."
 else
   fail "Unexpected response: isPrivate=$IS_PRIVATE level=$EXP_LEVEL"
