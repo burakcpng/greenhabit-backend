@@ -1133,7 +1133,8 @@ class TestHabitCap:
             habit_system.create_habit(db, user_id, habit_body(title=f"Habit {n}"), "UTC")
         response = client.post("/api/habits?tz=UTC", json=habit_body(title="One too many"))
         assert response.status_code == 400
-        assert "30 active habits" in response.json()["detail"]
+        assert response.json()["detail"] == "You've reached the limit of 30 repeating tasks. Delete one to add a new one.", \
+            "the same words as the app (TaskFormModel.habitLimitMessage)"
         assert db.habits.count_documents({"userId": user_id}) == MAX_ACTIVE_HABITS
 
     def test_deleting_a_habit_frees_a_slot(self, db, client, user_id):

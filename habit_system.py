@@ -457,8 +457,8 @@ def create_habit(db, user_id: str, data: Dict, tz_id: Optional[str]) -> Dict:
     if active_count >= MAX_ACTIVE_HABITS:
         raise HabitError(
             400,
-            f"You've reached the limit of {MAX_ACTIVE_HABITS} active habits. "
-            "Delete a habit to add a new one.",
+            f"You've reached the limit of {MAX_ACTIVE_HABITS} repeating tasks. "
+            "Delete one to add a new one.",
         )
 
     today = today_for(tz_id)
