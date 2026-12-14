@@ -979,9 +979,69 @@ def list_team_challenges(db, team_id: str, user_id: str, *, include_hidden: bool
     if not include_hidden:
         query["hidden"] = {"$ne": True}
     docs = list(db.challenges.find(query).sort([("sortOrder", 1), ("createdAt", 1)]))
+    pinned = _pinned_id(db, team_id)
+    docs.sort(key=lambda d: 0 if d["id"] == pinned else 1)        # the challenge of the week first (stable)
     added = added_challenge_ids(db, user_id, [d["id"] for d in docs])
     attribution = Attribution(db, user_id)
-    return [public_challenge(d, is_added=d["id"] in added, admin=manager, attribution=attribution) for d in docs]
+    out = []
+    for d in docs:
+        item = public_challenge(d, is_added=d["id"] in added, admin=manager, attribution=attribution)
+        item["isPinned"] = d["id"] == pinned
+        out.append(item)
+    return out
+
+
+# ======================== CHALLENGE OF THE WEEK ========================
+#
+# An admin (manage_challenges) pins one visible team challenge; it stays until
+# it is unpinned or replaced. Stored on the team (pinnedChallengeId, pinnedAt,
+# pinnedBy). A pinned challenge that gets hidden is no longer shown, and the
+# pin is cleared the next time it's read.
+
+def _pinned_id(db, team_id: str) -> Optional[str]:
+    team = db.teams.find_one({"id": team_id}, {"pinnedChallengeId": 1}) or {}
+    pinned = team.get("pinnedChallengeId")
+    if not pinned:
+        return None
+    doc = db.challenges.find_one({"id": pinned, "scope": "team", "teamId": team_id}, {"hidden": 1})
+    if not doc or doc.get("hidden"):
+        db.teams.update_one({"id": team_id, "pinnedChallengeId": pinned},
+                            {"$set": {"pinnedChallengeId": None, "pinnedAt": None, "pinnedBy": None}})
+        return None
+    return pinned
+
+
+def challenge_of_the_week(db, team_id: str, user_id: str) -> Optional[Dict]:
+    """For a member: the pinned challenge as in the team list (isAdded for them), or None."""
+    pinned = _pinned_id(db, team_id)
+    if not pinned:
+        return None
+    doc = db.challenges.find_one({"id": pinned})
+    team = db.teams.find_one({"id": team_id}, {"pinnedAt": 1}) or {}
+    item = public_challenge(doc, is_added=bool(added_challenge_ids(db, user_id, [pinned])),
+                            attribution=Attribution(db, user_id))
+    item["isPinned"] = True
+    item["pinnedAt"] = team.get("pinnedAt")
+    return item
+
+
+def pin_team_challenge(db, team_id: str, actor_id: str, challenge_id: Optional[str]) -> Optional[Dict]:
+    """Pin (replacing any other) or, with None, unpin. Returns the pinned challenge document or None."""
+    from datetime import datetime
+    _require_manager(db, team_id, actor_id)
+    now = datetime.utcnow()
+    if challenge_id is None:
+        db.teams.update_one({"id": team_id}, {"$set": {"pinnedChallengeId": None, "pinnedAt": None,
+                                                       "pinnedBy": None, "updatedAt": now}})
+        return None
+    doc = db.challenges.find_one({"id": challenge_id, "scope": "team", "teamId": team_id})
+    if not doc:
+        raise ChallengeError(404, "Challenge not found")
+    if doc.get("hidden"):
+        raise ChallengeError(409, "Show this challenge to the team before pinning it")
+    db.teams.update_one({"id": team_id}, {"$set": {"pinnedChallengeId": challenge_id, "pinnedAt": now,
+                                                   "pinnedBy": actor_id, "updatedAt": now}})
+    return doc
 
 
 def _next_team_order(db, team_id: str) -> int:

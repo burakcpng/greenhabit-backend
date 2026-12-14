@@ -177,9 +177,10 @@ def _notify_team_new(db, team_id: str, actor_id: str, titles, skip=()):
         title, body = "New team challenge", f"{team.get('name') or 'Your team'}: {titles[0]}"
     else:
         title, body = "New team challenges", f"{len(titles)} new challenges in {team.get('name') or 'your team'}"
-    return prefs.push_many(db, members, "teamUpdates", title, body,
+    return prefs.push_many(db, members, "teamNewChallenge", title, body,
                            {"type": "team_challenge_added", "teamId": team_id},
-                           throttle_prefix=f"teamnew:{team_id}:", throttle_seconds=TEAM_PUSH_THROTTLE)
+                           throttle_prefix=f"teamnew:{team_id}:", throttle_seconds=TEAM_PUSH_THROTTLE,
+                           team_id=team_id)
 
 
 # ======================== MY LIST ========================
@@ -227,6 +228,7 @@ class CompleteChallengePayload(BaseModel):
 @router.post("/me/challenges/{instance_id}/complete")
 def complete_my_challenge(
     instance_id: str,
+    background: BackgroundTasks,
     payload: Optional[CompleteChallengePayload] = Body(None),
     user_id: str = Depends(get_current_user),
 ):
@@ -257,6 +259,10 @@ def complete_my_challenge(
         print(f"⚠️ Streak validation warning (non-blocking): {e}")
         streak_info = safe_streak_fallback(db, user_id)
 
+    import team_feed
+    item = team_feed.on_completion(db, user_id, instance)
+    if item:
+        background.add_task(team_feed.completion_push(db, item["teamId"], user_id, instance.get("title", "")))
     new_badges = badge_system.check(db, user_id)
     total = points_ledger.total_points(db, user_id)
     return _jsonable({
@@ -314,6 +320,8 @@ def create_team_challenge(team_id: str, payload: TeamChallengePayload, backgroun
                                        points=payload.points, template_id=payload.templateId)
     except cs.ChallengeError as e:
         raise _http(e)
+    import team_feed
+    team_feed.on_team_challenges(_db(), team_id, user_id, [doc])
     background.add_task(_notify_team_new(_db(), team_id, user_id, [doc.get("title")]))
     return _jsonable({"challenge": cs.public_challenge(doc, admin=True, attribution=cs.Attribution(_db(), user_id))})
 
@@ -373,8 +381,10 @@ def bulk_create_team_challenges(
     created = report.get("created") or []
     if not dryRun and created:
         db = _db()
-        titles = [c.get("title") for c in db.challenges.find({"id": {"$in": created}}, {"title": 1})]
-        background.add_task(_notify_team_new(db, team_id, user_id, titles))
+        docs = list(db.challenges.find({"id": {"$in": created}}, {"id": 1, "title": 1}))
+        import team_feed
+        team_feed.on_team_challenges(db, team_id, user_id, docs)
+        background.add_task(_notify_team_new(db, team_id, user_id, [c.get("title") for c in docs]))
     return report
 
 
@@ -522,9 +532,10 @@ def _notify_added(db, suggester_id: str, team_id: str, challenge_id: str):
 
     async def send():
         team = db.teams.find_one({"id": team_id}, {"name": 1}) or {}
-        await prefs.push(db, suggester_id, "teamUpdates", "Suggestion added",
+        await prefs.push(db, suggester_id, "teamSuggestionAccepted", "Suggestion added",
                          f"Your challenge was added to {team.get('name') or 'your team'}!",
-                         {"type": "team_suggestion_added", "teamId": team_id, "challengeId": challenge_id})
+                         {"type": "team_suggestion_added", "teamId": team_id, "challengeId": challenge_id},
+                         team_id=team_id)
     return send
 
 
@@ -544,6 +555,8 @@ def accept_team_suggestion(
         doc, suggester_id = ss.accept(db, team_id, user_id, suggestion_id, changes)
     except cs.ChallengeError as e:
         raise _http(e)
+    import team_feed
+    team_feed.on_suggestion_accepted(db, team_id, user_id, suggester_id, doc)
     background.add_task(_notify_added(db, suggester_id, team_id, doc["id"]))
     background.add_task(_notify_team_new(db, team_id, user_id, [doc.get("title")], skip={suggester_id}))
     return _jsonable({"challenge": cs.public_challenge(doc, admin=True, attribution=cs.Attribution(db, user_id))})
@@ -679,9 +692,94 @@ def get_notification_settings(user_id: str = Depends(get_current_user)):
 
 @router.patch("/me/notification-settings")
 def update_notification_settings(changes: dict = Body(...), user_id: str = Depends(get_current_user)):
-    """{"teamUpdates": false, ...}: only the known switches, only true/false."""
+    """{"teamCompletions": false, ...}: only the known switches, only true/false ("teamUpdates" sets both old ones)."""
     import notification_prefs as prefs
     try:
         return prefs.update(_db(), user_id, changes)
     except prefs.PrefsError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
+
+
+# ======================== TEAM: FEED, ALUMNI, CHALLENGE OF THE WEEK, MUTE ========================
+
+def _feed_http(e) -> HTTPException:
+    return HTTPException(status_code=e.status_code, detail=e.detail)
+
+
+@router.get("/teams/{team_id}/feed")
+def get_team_feed(team_id: str, background: BackgroundTasks,
+                  before: Optional[str] = Query(None, max_length=64),
+                  limit: int = Query(20, ge=1, le=50),
+                  user_id: str = Depends(get_current_user)):
+    """Newest first; pass the last item's id as `before` for the next page (nextCursor)."""
+    import team_feed
+    db = _db()
+    try:
+        page = team_feed.list_feed(db, team_id, user_id, before=before, limit=limit)
+    except team_feed.FeedError as e:
+        raise _feed_http(e)
+    if team_feed.weekly_summary_due(db, team_id):
+        # Without a weekly job the summary still goes out, the first time someone opens the team.
+        background.add_task(team_feed.send_weekly_summary, db, team_id)
+    return _jsonable(page)
+
+
+class ReactionPayload(BaseModel):
+    emoji: Optional[str] = Field(None, max_length=8)
+
+
+@router.put("/teams/{team_id}/feed/{item_id}/reaction")
+def react_to_team_feed_item(team_id: str, item_id: str, payload: ReactionPayload,
+                            user_id: str = Depends(get_current_user)):
+    """{"emoji": "👏"} sets my reaction; the same one again or null takes it back."""
+    import team_feed
+    check_rate_limit(user_id, "team_react")
+    try:
+        return _jsonable({"item": team_feed.react(_db(), team_id, user_id, item_id, payload.emoji)})
+    except team_feed.FeedError as e:
+        raise _feed_http(e)
+
+
+@router.get("/teams/{team_id}/alumni")
+def get_team_alumni(team_id: str, user_id: str = Depends(get_current_user)):
+    import team_system
+    db = _db()
+    if not db.team_members.find_one({"teamId": team_id, "userId": user_id}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Team not found")
+    alumni = team_system.list_alumni(db, team_id, user_id)
+    return _jsonable({"alumni": alumni, "count": len(alumni)})
+
+
+class PinPayload(BaseModel):
+    challengeId: Optional[str] = Field(None, max_length=64)
+
+
+@router.put("/teams/{team_id}/challenge-of-the-week")
+def pin_challenge_of_the_week(team_id: str, payload: PinPayload, user_id: str = Depends(get_current_user)):
+    """{"challengeId": id} pins (replacing any other); {"challengeId": null} unpins. Admins only."""
+    import team_feed
+    check_rate_limit(user_id, "team_challenge_manage")
+    db = _db()
+    team = db.teams.find_one({"id": team_id}, {"pinnedChallengeId": 1}) or {}
+    try:
+        doc = cs.pin_team_challenge(db, team_id, user_id, payload.challengeId)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    if doc and team.get("pinnedChallengeId") != doc["id"]:
+        team_feed.on_pinned(db, team_id, user_id, doc)
+    return _jsonable({"challengeOfTheWeek": cs.challenge_of_the_week(db, team_id, user_id)})
+
+
+class MutePayload(BaseModel):
+    muted: bool
+
+
+@router.put("/teams/{team_id}/mute")
+def mute_team(team_id: str, payload: MutePayload, user_id: str = Depends(get_current_user)):
+    """Mute this team: no team pushes from it, whatever the switches say."""
+    import notification_prefs as prefs
+    check_rate_limit(user_id, "team_mute")
+    db = _db()
+    if not db.team_members.find_one({"teamId": team_id, "userId": user_id}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Team not found")
+    return {"muted": prefs.set_muted(db, user_id, team_id, payload.muted)}

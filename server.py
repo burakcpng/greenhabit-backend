@@ -1,6 +1,6 @@
 from fastapi import FastAPI, APIRouter, HTTPException, Query, Body, Header, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 from datetime import datetime, date, timedelta
 from typing import List, Optional
 import os
@@ -1378,6 +1378,10 @@ def startup_event():
             import notification_prefs
             challenge_sharing.ensure_indexes(db)
             notification_prefs.ensure_indexes(db)
+            import team_feed
+            from team_system import ensure_alumni_indexes
+            team_feed.ensure_indexes(db)
+            ensure_alumni_indexes(db)
         except Exception as challenge_idx_err:
             print(f"❌ Challenge index creation failed: {challenge_idx_err}")
 
@@ -2580,16 +2584,17 @@ def get_team_stats_endpoint(
 @api.get("/teams/{team_id}/leaderboard")
 def get_team_leaderboard_endpoint(
     team_id: str,
+    period: str = Query("all", pattern="^(all|month)$"),
     user_id: str = Depends(get_current_user)
 ):
-    """Get team leaderboard"""
+    """Team leaderboard: period=all (points since joining, the default) or month (this calendar month, UTC)."""
     try:
         db = get_db()
         from team_system import get_team_leaderboard
         _require_team_member(db, team_id, user_id)
         
-        leaderboard = get_team_leaderboard(db, team_id)
-        return {"leaderboard": leaderboard, "count": len(leaderboard)}
+        leaderboard = get_team_leaderboard(db, team_id, period)
+        return {"leaderboard": leaderboard, "count": len(leaderboard), "period": period}
     except HTTPException:
         raise
     except Exception as e:
@@ -2605,6 +2610,8 @@ class UpdateTeamSettingsPayload(BaseModel):
     whoCanChangeSettings: Optional[str] = None
     whoCanManageChallenges: Optional[str] = None
     whoCanManageJoinCode: Optional[str] = None
+    allowSuggestions: Optional[StrictBool] = None
+    suggestionDailyLimit: Optional[StrictInt] = None
 
 class UpdateTeamInfoPayload(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=50)

@@ -29,7 +29,11 @@ DEFAULT_TEAM_SETTINGS = {
     "whoCanChangeSettings": "admin",   # minimum role to modify these settings
     "whoCanManageChallenges": "admin", # minimum role to create/edit/hide/reorder team challenges
     "whoCanManageJoinCode": "admin",   # minimum role to see/regenerate/disable the join code
+    "allowSuggestions": True,          # members may suggest their own challenges to the team
+    "suggestionDailyLimit": 2,         # suggestions per member per UTC day (1-5)
 }
+SUGGESTION_LIMIT_RANGE = (1, 5)
+ROLE_SETTING_KEYS = {k for k, v in DEFAULT_TEAM_SETTINGS.items() if isinstance(v, str)}
 
 # Maps setting keys to human-readable action names
 PERMISSION_ACTIONS = {
@@ -227,7 +231,13 @@ def get_my_team(db, user_id: str) -> Optional[Dict]:
     
     # Include team settings for client-side permission gating
     team["settings"] = PermissionManager.get_team_settings(db, team["id"])
-    
+
+    # The challenge of the week (Home and the top of the team list) and my mute
+    from challenge_system import challenge_of_the_week
+    team["challengeOfTheWeek"] = challenge_of_the_week(db, team["id"], user_id)
+    import notification_prefs
+    team["isMuted"] = notification_prefs.is_muted(db, user_id, team["id"])
+
     return team
 
 
@@ -257,6 +267,7 @@ def delete_team(db, team_id: str, user_id: str) -> Dict:
     # v2: the team's challenges and everyone's uncompleted instances of them
     from challenge_system import delete_team_challenges
     delete_team_challenges(db, team_id)
+    forget_team_extras(db, team_id)
 
     # Delete team
     db.teams.delete_one({"id": team_id})
@@ -278,6 +289,8 @@ def leave_team(db, team_id: str, user_id: str) -> Dict:
     if not membership:
         return {"success": False, "message": "You are not a member of this team"}
     
+    record_alumnus(db, membership, "left")
+
     # Remove member
     db.team_members.delete_one({"teamId": team_id, "userId": user_id})
 
@@ -295,6 +308,72 @@ def leave_team(db, team_id: str, user_id: str) -> Dict:
     )
     
     return {"success": True, "message": "You have left the team"}
+
+
+# ======================== ALUMNI (HALL OF FAME) ========================
+#
+# A member who leaves or is removed drops off the leaderboard and is kept in
+# team_alumni: points and challenges completed while on the team, and the
+# dates. Someone who rejoins is not listed while they are a member; leaving
+# again adds the new period to the same entry. A deleted account is removed
+# (handle_user_deletion_teams); a deleted team takes its alumni with it.
+#
+# team_alumni: teamId, userId, points, challengesCompleted, firstJoinedAt,
+#              lastJoinedAt, leftAt, reason ("left" | "removed"), periods
+
+def ensure_alumni_indexes(db) -> None:
+    db.team_alumni.create_index([("teamId", 1), ("userId", 1)], unique=True, name="alumni_team_user")
+    db.team_alumni.create_index([("userId", 1)], name="alumni_user")
+
+
+def record_alumnus(db, membership: Dict, reason: str, now: Optional[datetime] = None) -> None:
+    """Never raises: leaving a team must work even if this fails."""
+    try:
+        moment = now or datetime.utcnow()
+        activity = member_activity_since_joining(db, membership)
+        joined = membership.get("joinedAt") or moment
+        db.team_alumni.update_one(
+            {"teamId": membership["teamId"], "userId": membership["userId"]},
+            {"$inc": {"points": activity["pointsSinceJoining"],
+                      "challengesCompleted": activity["challengesCompletedSinceJoining"], "periods": 1},
+             "$min": {"firstJoinedAt": joined},
+             "$set": {"lastJoinedAt": joined, "leftAt": moment, "reason": reason}},
+            upsert=True)
+    except Exception as error:
+        print(f"⚠️ Alumni record failed: {type(error).__name__}")
+
+
+def list_alumni(db, team_id: str, viewer_id: str) -> List[Dict]:
+    """Members only. Current members, blocked (either way) and banned people are left out;
+    someone who hides their stats is shown without numbers. Most points first."""
+    import team_feed
+    audience = team_feed.Audience(db, viewer_id)
+    current = {m["userId"] for m in db.team_members.find({"teamId": team_id}, {"userId": 1})}
+    out = []
+    for doc in db.team_alumni.find({"teamId": team_id}):
+        uid = doc["userId"]
+        if uid in current or audience.hidden(uid):
+            continue
+        if not db.users.find_one({"userId": uid}, {"_id": 1}):
+            continue                     # account gone (cleanup missed): never show it
+        shows = audience.shows_stats(uid)
+        out.append({
+            "userId": uid, "displayName": audience.name(uid),
+            "points": int(doc.get("points") or 0) if shows else None,
+            "challengesCompleted": int(doc.get("challengesCompleted") or 0) if shows else None,
+            "joinedAt": doc.get("firstJoinedAt"), "leftAt": doc.get("leftAt"),
+        })
+    out.sort(key=lambda a: (-(a["points"] or 0), a["displayName"].lower()))
+    return out
+
+
+def forget_team_extras(db, team_id: str) -> None:
+    """A deleted team: alumni, feed, reactions, summaries and mutes go with it."""
+    import notification_prefs
+    import team_feed
+    db.team_alumni.delete_many({"teamId": team_id})
+    team_feed.delete_team(db, team_id)
+    notification_prefs.forget_team(db, team_id)
 
 
 # ======================== TEAM MEMBERS ========================
@@ -374,6 +453,8 @@ def remove_member(db, team_id: str, actor_id: str, target_user_id: str) -> Dict:
        PermissionManager.get_role_level(actor_role) <= PermissionManager.get_role_level(target_role):
         return {"success": False, "message": "Cannot remove a member with equal or higher role"}
     
+    record_alumnus(db, membership, "removed")
+
     # Remove member
     db.team_members.delete_one({"teamId": team_id, "userId": target_user_id})
 
@@ -650,27 +731,55 @@ def get_team_stats(db, team_id: str) -> Dict:
     }
 
 
-def get_team_leaderboard(db, team_id: str) -> List[Dict]:
+LEADERBOARD_PERIODS = ("all", "month")
+
+
+def month_start(now: Optional[datetime] = None) -> datetime:
+    moment = now or datetime.utcnow()
+    return datetime(moment.year, moment.month, 1)
+
+
+def get_team_leaderboard(db, team_id: str, period: str = "all", now: Optional[datetime] = None) -> List[Dict]:
     """
-    Team leaderboard (v2): members ranked by points earned since they joined
-    this team (ledger entries after joinedAt). Banned users are hidden.
+    Team leaderboard (v2): current members ranked by points.
+      "all"    points since they joined this team (as before; no season reset)
+      "month"  points this calendar month (UTC), counted from when they joined
+               if that was later
+    `points` / `challengesCompleted` are for the period; pointsSinceJoining and
+    challengesCompletedSinceJoining are always all time. Banned users are hidden.
     """
+    from challenge_system import count_completed
+    from points_ledger import total_points
     from social_system import get_banned_user_ids
+    if period not in LEADERBOARD_PERIODS:
+        raise ValueError(period)
     banned_users = set(get_banned_user_ids(db))
+    start = month_start(now)
 
     leaderboard = []
     for m in db.team_members.find({"teamId": team_id}):
         if m["userId"] in banned_users:
             continue
         user_profile = db.user_profiles.find_one({"userId": m["userId"]})
+        activity = member_activity_since_joining(db, m)
+        if period == "month":
+            joined = m.get("joinedAt")
+            since = max(joined, start) if joined else start
+            points = total_points(db, m["userId"], since=since)
+            completed = count_completed(db, m["userId"], since=since)
+        else:
+            points = activity["pointsSinceJoining"]
+            completed = activity["challengesCompletedSinceJoining"]
         leaderboard.append({
             "userId": m["userId"],
             "displayName": user_profile.get("displayName", "Anonymous") if user_profile else "Anonymous",
             "role": m["role"],
-            **member_activity_since_joining(db, m),
+            **activity,
+            "points": points,
+            "challengesCompleted": completed,
         })
 
-    leaderboard.sort(key=lambda x: x["pointsSinceJoining"], reverse=True)
+    leaderboard.sort(key=lambda x: (-x["points"], x["displayName"].lower()))
     for i, entry in enumerate(leaderboard):
         entry["rank"] = i + 1
     return leaderboard
@@ -704,7 +813,14 @@ def update_team_settings(db, team_id: str, user_id: str, settings_data: Dict) ->
     for key, value in settings_data.items():
         if key not in valid_setting_keys:
             continue  # Ignore unknown keys
-        if value not in VALID_ROLES:
+        if key == "allowSuggestions":
+            if not isinstance(value, bool):
+                return {"success": False, "message": "allowSuggestions is true or false"}
+        elif key == "suggestionDailyLimit":
+            low, high = SUGGESTION_LIMIT_RANGE
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                return {"success": False, "message": f"The daily suggestion limit is {low} to {high}"}
+        elif value not in VALID_ROLES:
             return {"success": False, "message": f"Invalid role '{value}' for {key}"}
         update_fields[key] = value
     
@@ -998,10 +1114,15 @@ def handle_user_deletion_teams(db, user_id: str) -> Dict:
             db.team_settings.delete_many({"teamId": team_id})
             from challenge_system import delete_team_challenges
             delete_team_challenges(db, team_id)
+            forget_team_extras(db, team_id)
             print(f"   - Disbanded team: {team.get('name', 'Unknown')}")
         
-        # Remove user from teams where they are a member (not creator)
+        # Remove user from teams where they are a member (not creator). No alumni
+        # entry: a deleted account also leaves every team's Alumni.
         db.team_members.delete_many({"userId": user_id})
+        db.team_alumni.delete_many({"userId": user_id})
+        import team_feed
+        team_feed.delete_user(db, user_id)
         
         # Delete pending invitations (sent + received)
         invitations_result = db.team_invitations.delete_many({

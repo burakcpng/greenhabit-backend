@@ -65,20 +65,32 @@ def team_challenge(world, who="admin", title="Clean the park"):
 # ======================== THE SETTINGS ========================
 
 def test_everything_is_on_until_turned_off(world):
-    assert settings(world, "member").json() == {
-        "newFollowers": True, "challengeSharing": True, "teamUpdates": True, "likesAndAdds": True}
+    assert settings(world, "member").json() == {"newFollowers": True, "challengeSharing": True, "likesAndAdds": True,
+        "teamNewChallenge": True, "teamSuggestionAccepted": True, "teamCompletions": True,
+        "teamWeeklySummary": True}
 
 
 def test_turning_one_off_keeps_the_others(world):
-    response = settings(world, "member", teamUpdates=False)
+    response = settings(world, "member", teamCompletions=False)
     assert response.status_code == 200
-    assert response.json() == {"newFollowers": True, "challengeSharing": True,
-                               "teamUpdates": False, "likesAndAdds": True}
-    assert settings(world, "member").json()["teamUpdates"] is False
-    assert settings(world, "admin").json()["teamUpdates"] is True, "per account"
+    assert response.json() == {**{"newFollowers": True, "challengeSharing": True, "likesAndAdds": True,
+        "teamNewChallenge": True, "teamSuggestionAccepted": True, "teamCompletions": True,
+        "teamWeeklySummary": True}, "teamCompletions": False}
+    assert settings(world, "member").json()["teamCompletions"] is False
+    assert settings(world, "admin").json()["teamCompletions"] is True, "per account"
 
 
-@pytest.mark.parametrize("body", [{}, {"dailyReminder": False}, {"teamUpdates": "no"}, {"teamUpdates": 0}])
+def test_the_old_team_updates_switch_carries_over(world):
+    world["db"].notification_prefs.insert_one({"userId": world["member"], "teamUpdates": False})
+    values = settings(world, "member").json()
+    assert values["teamNewChallenge"] is False and values["teamSuggestionAccepted"] is False
+    assert values["teamCompletions"] is True and values["teamWeeklySummary"] is True
+    assert "teamUpdates" not in values
+    values = settings(world, "admin", teamUpdates=False).json()          # an older app still sets both
+    assert values["teamNewChallenge"] is False and values["teamSuggestionAccepted"] is False
+
+
+@pytest.mark.parametrize("body", [{}, {"dailyReminder": False}, {"teamUpdates": "no"}, {"teamCompletions": 0}])
 def test_only_known_switches_and_only_true_or_false(world, body):
     as_user(world["member"])
     assert world["client"].patch("/api/me/notification-settings", json=body).status_code == 422
@@ -152,8 +164,8 @@ def test_a_new_team_challenge_tells_everyone_but_its_author(world):
     assert pushes[0][3] == {"type": "team_challenge_added", "teamId": world["team"]}
 
 
-def test_team_updates_off_and_the_30_minute_throttle(world):
-    settings(world, "owner", teamUpdates=False)
+def test_new_challenge_switch_off_and_the_30_minute_throttle(world):
+    settings(world, "owner", teamNewChallenge=False)
     team_challenge(world, title="One")
     team_challenge(world, title="Two")
     pushes = [p for p in world["pushes"] if p[1] == "New team challenge"]
@@ -178,9 +190,9 @@ def test_dry_run_pushes_nothing(world):
     assert world["pushes"] == []
 
 
-def test_suggestion_added_respects_team_updates(world):
+def test_suggestion_added_respects_its_switch(world):
     challenge_id = own(world, "member")
-    settings(world, "member", teamUpdates=False)
+    settings(world, "member", teamSuggestionAccepted=False)
     as_user(world["member"])
     assert world["client"].post(f"/api/challenges/{challenge_id}/suggest").status_code == 201
     as_user(world["admin"])
@@ -204,10 +216,10 @@ def test_a_failed_push_never_raises(world, monkeypatch):
         raise RuntimeError("APNs down")
     monkeypatch.setattr(notification_system, "send_push_notification", broken)
     import asyncio
-    assert asyncio.run(prefs.push(world["db"], world["member"], "teamUpdates", "t", "b")) is False
+    assert asyncio.run(prefs.push(world["db"], world["member"], "teamNewChallenge", "t", "b")) is False
 
 
 def test_account_deletion_removes_the_settings(world):
-    settings(world, "member", teamUpdates=False)
+    settings(world, "member", teamCompletions=False)
     prefs.delete_user(world["db"], world["member"])
     assert world["db"].notification_prefs.count_documents({}) == 0

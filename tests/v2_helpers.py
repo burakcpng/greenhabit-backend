@@ -41,6 +41,10 @@ def new_db():
         challenge_sharing.ensure_indexes(database)
         import notification_prefs
         notification_prefs.ensure_indexes(database)
+        import team_feed
+        team_feed.ensure_indexes(database)
+        import team_system
+        team_system.ensure_alumni_indexes(database)
     except ImportError:
         pass
     return database

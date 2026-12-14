@@ -105,6 +105,9 @@ def check(db, user_id: str, now: Optional[datetime] = None) -> List[Dict]:
         except DuplicateKeyError:          # a concurrent check got there first
             continue
         new.append({"id": badge_id, "unlockedAt": moment})
+    if new:                                # the team feed shows it (names are the app's)
+        import team_feed
+        team_feed.on_badges(db, user_id, new, moment)
     return new
 
 

@@ -8,7 +8,10 @@ templateId = source, suggestedBy = suggester), add an edited version, or
 decline (silently).
 
 Limits (server-enforced):
-  - DAILY_LIMIT suggestions per member per UTC day (any team, any outcome);
+  - the team's suggestionDailyLimit (1-5, default DAILY_LIMIT) suggestions per
+    member per UTC day (any team, any outcome);
+  - none at all while the team's allowSuggestions is off (pending ones can
+    still be answered);
   - the same challenge once per team, whatever happened to it (a declined one
     is not offered again);
   - PENDING_LIMIT pending suggestions per member.
@@ -77,6 +80,9 @@ def suggest(db, user_id: str, challenge_id: str, *, now: Optional[datetime] = No
     team_id = cs.user_team_id(db, user_id)
     if not team_id:
         raise ChallengeError(403, "Join a team to suggest challenges")
+    allowed, daily_limit = team_rules(db, team_id)
+    if not allowed:
+        raise ChallengeError(403, "Your team isn't taking suggestions right now")
     # Same rules as any challenge (lengths, profanity); the text is checked again here.
     cs.validate_challenge_fields(challenge.get("title"), challenge.get("description"),
                                  challenge.get("category"), challenge.get("points"))
@@ -86,8 +92,9 @@ def suggest(db, user_id: str, challenge_id: str, *, now: Optional[datetime] = No
         raise ChallengeError(409, "You already suggested this challenge to your team")
     moment = _utc_now(now)
     day = moment.strftime("%Y-%m-%d")
-    if db.team_challenge_suggestions.count_documents({"suggesterId": user_id, "utcDay": day}) >= DAILY_LIMIT:
-        raise ChallengeError(429, f"You can suggest {DAILY_LIMIT} challenges a day. Try again tomorrow.")
+    if db.team_challenge_suggestions.count_documents({"suggesterId": user_id, "utcDay": day}) >= daily_limit:
+        what = "1 challenge" if daily_limit == 1 else f"{daily_limit} challenges"
+        raise ChallengeError(429, f"You can suggest {what} a day. Try again tomorrow.")
     if db.team_challenge_suggestions.count_documents({"suggesterId": user_id, "status": "pending"}) >= PENDING_LIMIT:
         raise ChallengeError(429, f"You have {PENDING_LIMIT} suggestions waiting for your team. "
                                   "Try again once some are answered.")
@@ -101,10 +108,21 @@ def suggest(db, user_id: str, challenge_id: str, *, now: Optional[datetime] = No
     return public_suggestion(doc)
 
 
+def team_rules(db, team_id: str) -> Tuple[bool, int]:
+    """(allowSuggestions, suggestionDailyLimit) from the team's settings."""
+    from team_system import PermissionManager
+    settings = PermissionManager.get_team_settings(db, team_id)
+    limit = settings.get("suggestionDailyLimit", DAILY_LIMIT)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        limit = DAILY_LIMIT
+    return bool(settings.get("allowSuggestions", True)), max(1, min(5, limit))
+
+
 def status_for(db, user_id: str, challenge_id: str) -> Dict:
     """
     What the button on my challenge shows: "noTeam", "available", "pending",
-    "onTeam" (added, or the team has it anyway) or "declined" (not offered again).
+    "onTeam" (added, or the team has it anyway), "declined" (not offered again)
+    or "off" (the team isn't taking suggestions).
     """
     _own_challenge(db, user_id, challenge_id)
     team_id = cs.user_team_id(db, user_id)
@@ -115,7 +133,8 @@ def status_for(db, user_id: str, challenge_id: str) -> Dict:
         return {"status": "onTeam", "teamName": team_name}
     existing = db.team_challenge_suggestions.find_one({"teamId": team_id, "challengeId": challenge_id})
     if not existing:
-        return {"status": "available", "teamName": team_name}
+        allowed, _ = team_rules(db, team_id)
+        return {"status": "available" if allowed else "off", "teamName": team_name}
     status = {"pending": "pending", "accepted": "onTeam", "declined": "declined"}[existing["status"]]
     return {"status": status, "teamName": team_name}
 
