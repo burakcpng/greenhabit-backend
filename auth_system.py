@@ -2,7 +2,7 @@ import os
 import time
 import jwt
 import requests
-from fastapi import HTTPException, Header, Depends
+from fastapi import HTTPException, Header, Depends, Request
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
@@ -385,20 +385,59 @@ def is_moderator(db, user_id: str) -> bool:
     return bool(user and user.get("isModerator", False))
 
 
+# ======================== ACCOUNT CHECK ON EVERY REQUEST ========================
+# A session token is a signed user id, valid for 30 days. The signature alone
+# can't tell that the account was deleted or banned since, so every
+# authenticated request also looks the account up (one read on the unique
+# users.userId index). No cache: production may run several worker processes,
+# and a per-process cache would let a deleted account's token keep working on
+# the others until it expired.
+
+ACCOUNT_GONE_DETAIL = "This account no longer exists. Please sign in again."
+ACCOUNT_SUSPENDED_DETAIL = "Your account is suspended."
+
+# What a banned account may still do: learn that it is banned (the app shows the
+# ban screen with the appeal link) and delete itself.
+BANNED_ALLOWED_PATHS = frozenset({
+    "/api/auth/ban-status",
+    "/api/auth/revoke-and-delete",
+    "/api/user/delete",
+})
+
+# Set by server.py (`lambda: get_db()`), so tests that patch server.get_db apply here too.
+account_db = None
+
+
+def check_account(user_id: str, path: str) -> None:
+    """401 when the account no longer exists, 403 when it's banned (except BANNED_ALLOWED_PATHS).
+    An unreachable database raises (503), never lets the request through unchecked."""
+    if account_db is None:
+        raise HTTPException(status_code=503, detail="Service unavailable")
+    user = account_db().users.find_one({"userId": user_id}, {"_id": 0, "isBanned": 1})
+    if user is None:           # an account without isBanned comes back as {}: it exists
+        raise HTTPException(status_code=401, detail=ACCOUNT_GONE_DETAIL)
+    if user.get("isBanned") and path not in BANNED_ALLOWED_PATHS:
+        raise HTTPException(status_code=403, detail=ACCOUNT_SUSPENDED_DETAIL)
+
+
 # Dependency for FastAPI Routes
 def get_current_user(
+    request: Request,
     authorization: str = Header(None),
     x_user_id: str = Header(None)  # Kept for migration logging only
 ) -> str:
     """
     Dependency to authenticate requests.
-    SECURITY: Only Bearer Token authentication is accepted.
+    SECURITY: Only Bearer Token authentication is accepted, and only for an
+    account that still exists and isn't banned (check_account).
     """
     
     # Check for Bearer Token (Required)
     if authorization and authorization.startswith("Bearer "):
         token = authorization.split(" ")[1]
-        return AuthSystem.verify_session_token(token)
+        user_id = AuthSystem.verify_session_token(token)
+        check_account(user_id, request.url.path)
+        return user_id
     
     # Log legacy attempts for migration monitoring (but reject them)
     if x_user_id:

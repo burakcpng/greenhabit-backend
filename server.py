@@ -16,6 +16,9 @@ from db import get_db, sanitize_doc, sanitize_docs
 
 from utils.text_safety import ProfanityFilter # ✅ Apple Guideline 1.2 Compliance
 from auth_system import AuthSystem, get_current_user, is_moderator # ✅ NEW Secure Auth
+import auth_system as _auth_system
+# Every authenticated request checks the account still exists and isn't banned.
+_auth_system.account_db = lambda: get_db()
 from rate_limiter import check_rate_limit, check_toggle_cooldown, check_ip_rate_limit  # ✅ Security: Rate Limiting
 
 app = FastAPI(
