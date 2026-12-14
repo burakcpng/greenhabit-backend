@@ -37,6 +37,10 @@ def new_db():
         suggestion_system.ensure_suggestion_indexes(database)
         import badge_system
         badge_system.ensure_badge_indexes(database)
+        import challenge_sharing
+        challenge_sharing.ensure_indexes(database)
+        import notification_prefs
+        notification_prefs.ensure_indexes(database)
     except ImportError:
         pass
     return database

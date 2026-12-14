@@ -372,7 +372,7 @@ class _Viewer:
         return False
 
 
-DEFAULT_DISPLAY_NAME = "GreenHabit User"
+DEFAULT_DISPLAY_NAME = "Anonymous"
 
 
 class Attribution:

@@ -64,25 +64,6 @@ class TestTasksHabitsShares:
                                                          "recurrence": {"type": "daily"}})
         assert task.status_code == 422 and habit.status_code == 422
 
-    @pytest.mark.parametrize("category", ["Energy", "Other"])
-    def test_every_share_type_rejects_old_categories(self, db, client, user_id, category):
-        add_profile(db, user_id, "Owner")
-        friend = new_user_id("friend")
-        add_profile(db, friend, "Friend")
-        team_id = make_team(db, user_id)
-        join_team(db, team_id, new_user_id("member"))
-        body = {"title": "t", "details": "", "category": category}
-        assert client.post("/api/shares", json={"recipientId": friend, **body}).status_code == 422
-        assert client.post(f"/api/teams/{team_id}/share-task", json=body).status_code == 422
-        assert client.post("/api/share", json=body).status_code == 422
-
-    def test_share_default_category_is_other(self, db, client, user_id):
-        add_profile(db, user_id, "Owner")
-        friend = new_user_id("friend")
-        add_profile(db, friend, "Friend")
-        assert client.post("/api/shares", json={"recipientId": friend, "title": "t"}).status_code == 200
-        assert db.task_shares.find_one({})["taskCategory"] == "other"
-
 
 class TestPreferences:
     def test_default_interests_are_the_new_categories(self, client):

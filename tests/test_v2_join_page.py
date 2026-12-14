@@ -28,7 +28,8 @@ def test_aasa_lists_join_links(client):
     components = client.get("/.well-known/apple-app-site-association").json()["applinks"]["details"][0]["components"]
     paths = [c["/"] for c in components]
     assert "/join/*" in paths
-    assert "/share/*" in paths and "/user/*" in paths, "the existing links stay"
+    assert "/user/*" in paths, "profile links stay"
+    assert "/share/*" not in paths, "task share links are gone (challenges are shared in the app)"
 
 
 def test_the_page_shows_the_code_and_the_app_store(client, monkeypatch):
@@ -42,11 +43,11 @@ def test_the_page_shows_the_code_and_the_app_store(client, monkeypatch):
     assert "noindex" in html
 
 
-def test_same_security_headers_as_the_share_pages(client):
+def test_same_security_headers_as_the_other_static_pages(client):
+    import server
     r = client.get("/join/ABCD2345")
-    share = client.get("/share/does-not-exist")
     for header in ("Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy"):
-        assert r.headers[header] == share.headers[header]
+        assert r.headers[header] == server._SHARE_PAGE_HEADERS[header]
     assert "script-src" not in r.headers["Content-Security-Policy"], "no scripts at all"
     assert r.headers["Cache-Control"] == "no-store"
 

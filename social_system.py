@@ -314,6 +314,28 @@ def get_banned_user_ids(db) -> List[str]:
 
 # ======================== USER PROFILE EXTENSION ========================
 
+PLACEHOLDER_NAMES = frozenset({"Eco Warrior", "GreenHabit User", "Anonymous"})
+
+
+def backfill_display_name(db, user_id: str):
+    """
+    A profile without a display name takes the account's name (the name from
+    Sign in with Apple/Google, or the email username) once, so the app shows
+    the real name everywhere. Placeholders are never copied: the app asks the
+    person for a name instead. Returns the name, or None.
+    """
+    user = db.users.find_one({"userId": user_id}, {"displayName": 1, "username": 1}) or {}
+    for candidate in (user.get("displayName"), user.get("username")):
+        name = (candidate or "").strip()
+        if name and name not in PLACEHOLDER_NAMES:
+            db.user_profiles.update_one(
+                {"userId": user_id, "$or": [{"displayName": None}, {"displayName": ""},
+                                            {"displayName": {"$exists": False}}]},
+                {"$set": {"displayName": name[:50]}})
+            return name[:50]
+    return None
+
+
 def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_public: bool = False) -> Dict:
     """
     Get extended social profile for a user
@@ -329,6 +351,10 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
     if not profile:
         # Create profile if doesn't exist
         profile = get_user_profile(db, user_id)
+    if not (profile.get("displayName") or "").strip():
+        backfilled = backfill_display_name(db, user_id)
+        if backfilled:
+            profile["displayName"] = backfilled
     
     # Get streak info
     streak_info = calculate_streak(db, user_id)
@@ -493,7 +519,7 @@ def get_task_leaderboard(
                 "addCount": {"$ifNull": ["$addCount", 0]},
                 "createdAt": 1,
                 "creatorId": "$userId",
-                "creatorName": {"$ifNull": ["$creator.displayName", "GreenHabit User"]},
+                "creatorName": {"$ifNull": ["$creator.displayName", "Anonymous"]},
             }
         }
     ]
@@ -675,22 +701,13 @@ async def follow_user(db, follower_id: str, followed_id: str) -> Dict:
         "createdAt": datetime.utcnow()
     })
     
-    # TRIGGER PUSH NOTIFICATION (await instead of asyncio.run)
-    try:
-        from notification_system import send_push_notification
-        
-        # Get follower name
-        follower = db.user_profiles.find_one({"userId": follower_id})
-        follower_name = follower.get("displayName", "Someone") if follower else "Someone"
-        
-        await send_push_notification(
-            db, 
-            followed_id, 
-            "New Follower! 👤", 
-            f"{follower_name} started following you."
-        )
-    except Exception as e:
-        print(f"Failed to send push: {e}")
+    # Push behind the "New Followers" switch (kept on the server).
+    import notification_prefs
+    follower = db.user_profiles.find_one({"userId": follower_id}) or {}
+    await notification_prefs.push(
+        db, followed_id, "newFollowers", "New Follower! 👤",
+        f"{follower.get('displayName') or 'Someone'} started following you.",
+        {"type": "new_follower", "followerId": follower_id})
     
     # Get updated counts
     follower_count = db.follows.count_documents({"followedId": followed_id})

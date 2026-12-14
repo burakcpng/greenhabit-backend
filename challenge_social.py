@@ -170,7 +170,10 @@ def like(db, user_id: str, challenge_id: str, now: Optional[datetime] = None) ->
     maybe_reward(db, kind="like", challenge=challenge, actor_id=user_id, now=moment)
     import badge_system
     badge_system.safe_check(db, challenge["creatorId"])        # "Crowd Favorite" for the creator
-    return _like_state(db, challenge_id, True)
+    state = _like_state(db, challenge_id, True)
+    # For the route's push to the creator; removed before the response.
+    state["_newLike"] = {"creatorId": challenge["creatorId"], "title": challenge.get("title", "")}
+    return state
 
 
 def unlike(db, user_id: str, challenge_id: str, now: Optional[datetime] = None) -> Dict:

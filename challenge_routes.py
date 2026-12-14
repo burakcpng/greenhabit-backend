@@ -120,7 +120,7 @@ def delete_my_challenge_source(challenge_id: str, user_id: str = Depends(get_cur
 
 
 @router.post("/challenges/{challenge_id}/add")
-def add_challenge(challenge_id: str, user_id: str = Depends(get_current_user)):
+def add_challenge(challenge_id: str, background: BackgroundTasks, user_id: str = Depends(get_current_user)):
     """
     Add a challenge to my list. No request body is read: every copied field
     comes from the stored challenge. Idempotent.
@@ -131,7 +131,55 @@ def add_challenge(challenge_id: str, user_id: str = Depends(get_current_user)):
         instance, created = cs.add_to_list(db, user_id, challenge_id)
     except cs.ChallengeError as e:
         raise _http(e)
+    if created:
+        background.add_task(_notify_creator(db, "added", instance.get("sourceCreatorId"), user_id,
+                                            challenge_id, instance.get("title", "")))
     return _jsonable({"instance": cs.public_instance(db, instance), "created": created})
+
+
+# ======================== PUSHES (each behind a notification switch) ========================
+
+CREATOR_PUSH_THROTTLE = 86400      # one push per challenge, person and kind a day (like/unlike/like is quiet)
+TEAM_PUSH_THROTTLE = 1800          # "new team challenge": at most one per member every 30 minutes
+
+
+def _name(db, user_id: str) -> str:
+    profile = db.user_profiles.find_one({"userId": user_id}, {"displayName": 1}) or {}
+    return profile.get("displayName") or "Someone"
+
+
+def _notify_creator(db, kind: str, creator_id, actor_id: str, challenge_id: str, title: str):
+    """Likes & adds on my challenges ("likesAndAdds"); never for my own actions."""
+    import notification_prefs as prefs
+
+    async def send():
+        if not creator_id or creator_id == actor_id:
+            return
+        from block_system import is_blocked
+        if is_blocked(db, creator_id, actor_id):
+            return
+        verb = "liked" if kind == "liked" else "added"
+        await prefs.push(db, creator_id, "likesAndAdds", f"Your challenge was {verb}",
+                         f"{_name(db, actor_id)} {verb} \u201c{title}\u201d" + (" to their list" if kind == "added" else ""),
+                         {"type": f"challenge_{kind}", "challengeId": challenge_id},
+                         throttle_key=f"{kind}:{challenge_id}:{actor_id}", throttle_seconds=CREATOR_PUSH_THROTTLE)
+    return send
+
+
+def _notify_team_new(db, team_id: str, actor_id: str, titles, skip=()):
+    """Team updates: new team challenge(s) for everyone on the team but the one who added them."""
+    import notification_prefs as prefs
+    team = db.teams.find_one({"id": team_id}, {"name": 1}) or {}
+    members = [m["userId"] for m in db.team_members.find({"teamId": team_id}, {"userId": 1})
+               if m["userId"] != actor_id and m["userId"] not in skip]
+    titles = [t for t in titles if t]
+    if len(titles) == 1:
+        title, body = "New team challenge", f"{team.get('name') or 'Your team'}: {titles[0]}"
+    else:
+        title, body = "New team challenges", f"{len(titles)} new challenges in {team.get('name') or 'your team'}"
+    return prefs.push_many(db, members, "teamUpdates", title, body,
+                           {"type": "team_challenge_added", "teamId": team_id},
+                           throttle_prefix=f"teamnew:{team_id}:", throttle_seconds=TEAM_PUSH_THROTTLE)
 
 
 # ======================== MY LIST ========================
@@ -257,7 +305,8 @@ class TeamChallengePayload(BaseModel):
 
 
 @router.post("/teams/{team_id}/challenges", status_code=201)
-def create_team_challenge(team_id: str, payload: TeamChallengePayload, user_id: str = Depends(get_current_user)):
+def create_team_challenge(team_id: str, payload: TeamChallengePayload, background: BackgroundTasks,
+                          user_id: str = Depends(get_current_user)):
     check_rate_limit(user_id, "team_challenge_manage")
     try:
         doc = cs.create_team_challenge(_db(), team_id, user_id, title=payload.title,
@@ -265,6 +314,7 @@ def create_team_challenge(team_id: str, payload: TeamChallengePayload, user_id: 
                                        points=payload.points, template_id=payload.templateId)
     except cs.ChallengeError as e:
         raise _http(e)
+    background.add_task(_notify_team_new(_db(), team_id, user_id, [doc.get("title")]))
     return _jsonable({"challenge": cs.public_challenge(doc, admin=True, attribution=cs.Attribution(_db(), user_id))})
 
 
@@ -302,6 +352,7 @@ def reorder_team_challenges(team_id: str, payload: ReorderPayload, user_id: str 
 @router.post("/teams/{team_id}/challenges/bulk")
 def bulk_create_team_challenges(
     team_id: str,
+    background: BackgroundTasks,
     body: dict = Body(...),
     dryRun: bool = Query(False),
     user_id: str = Depends(get_current_user),
@@ -319,6 +370,11 @@ def bulk_create_team_challenges(
         raise _http(e)
     if not report["valid"]:
         raise HTTPException(status_code=422, detail={"message": "Nothing was created", **report})
+    created = report.get("created") or []
+    if not dryRun and created:
+        db = _db()
+        titles = [c.get("title") for c in db.challenges.find({"id": {"$in": created}}, {"title": 1})]
+        background.add_task(_notify_team_new(db, team_id, user_id, titles))
     return report
 
 
@@ -461,17 +517,14 @@ def get_team_suggestions(team_id: str, user_id: str = Depends(get_current_user))
 
 
 def _notify_added(db, suggester_id: str, team_id: str, challenge_id: str):
-    """Push to the suggester (declines are silent)."""
+    """Push to the suggester, behind "Team updates" (declines are silent)."""
+    import notification_prefs as prefs
+
     async def send():
-        try:
-            from notification_system import send_push_notification
-            team = db.teams.find_one({"id": team_id}, {"name": 1}) or {}
-            await send_push_notification(
-                db, suggester_id, "Suggestion added",
-                f"Your challenge was added to {team.get('name') or 'your team'}!",
-                {"type": "team_suggestion_added", "teamId": team_id, "challengeId": challenge_id})
-        except Exception as error:   # a failed push never fails the request
-            print(f"⚠️ Suggestion push failed: {error}")
+        team = db.teams.find_one({"id": team_id}, {"name": 1}) or {}
+        await prefs.push(db, suggester_id, "teamUpdates", "Suggestion added",
+                         f"Your challenge was added to {team.get('name') or 'your team'}!",
+                         {"type": "team_suggestion_added", "teamId": team_id, "challengeId": challenge_id})
     return send
 
 
@@ -492,6 +545,7 @@ def accept_team_suggestion(
     except cs.ChallengeError as e:
         raise _http(e)
     background.add_task(_notify_added(db, suggester_id, team_id, doc["id"]))
+    background.add_task(_notify_team_new(db, team_id, user_id, [doc.get("title")], skip={suggester_id}))
     return _jsonable({"challenge": cs.public_challenge(doc, admin=True, attribution=cs.Attribution(db, user_id))})
 
 
@@ -509,14 +563,19 @@ def decline_team_suggestion(team_id: str, suggestion_id: str, user_id: str = Dep
 # ======================== LIKES, TOP CHALLENGES, CREATOR ACTIVITY (M10) ========================
 
 @router.post("/challenges/{challenge_id}/like")
-def like_challenge(challenge_id: str, user_id: str = Depends(get_current_user)):
+def like_challenge(challenge_id: str, background: BackgroundTasks, user_id: str = Depends(get_current_user)):
     """Idempotent. Not on my own challenges (403); others' must be visible to me (404)."""
     import challenge_social as social
     check_rate_limit(user_id, "like")
+    db = _db()
     try:
-        return social.like(_db(), user_id, challenge_id)
+        state = social.like(db, user_id, challenge_id)
     except cs.ChallengeError as e:
         raise _http(e)
+    liked = state.pop("_newLike", None)
+    if liked:
+        background.add_task(_notify_creator(db, "liked", liked["creatorId"], user_id, challenge_id, liked["title"]))
+    return state
 
 
 @router.delete("/challenges/{challenge_id}/like")
@@ -546,3 +605,83 @@ def get_creator_activity(user_id: str = Depends(get_current_user)):
     """Today's (UTC) likes and adds of my challenges and the creator points earned, for an in-app notice."""
     import challenge_social as social
     return social.creator_activity_today(_db(), user_id)
+
+
+# ======================== CHALLENGE SHARING (in the app, replaces task sharing) ========================
+
+class ShareChallengePayload(BaseModel):
+    recipientIds: list = Field(default_factory=list)
+    team: bool = False
+    message: Optional[str] = Field(None, max_length=500)    # the 140 limit is checked with a clear message
+
+
+@router.post("/challenges/{challenge_id}/share")
+def share_challenge(challenge_id: str, payload: ShareChallengePayload, background: BackgroundTasks,
+                    user_id: str = Depends(get_current_user)):
+    """To friends (people I follow) and/or my team. Returns {"sent", "skipped": [{userId, reason}]}."""
+    import challenge_sharing as sharing
+    import notification_prefs as prefs
+    check_rate_limit(user_id, "challenge_share")
+    db = _db()
+    try:
+        result = sharing.share(db, user_id, challenge_id, recipient_ids=payload.recipientIds,
+                               team=payload.team, message=payload.message)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    if result["recipientIds"]:
+        background.add_task(prefs.push_many(
+            db, result["recipientIds"], "challengeSharing", f"{result['senderName']} shared a challenge",
+            result["title"], {"type": "challenge_shared"}))
+    return {"sent": result["sent"], "skipped": result["skipped"]}
+
+
+@router.get("/me/challenge-shares")
+def get_challenge_inbox(user_id: str = Depends(get_current_user)):
+    """Challenges shared with me that I haven't added or dismissed (newest first)."""
+    import challenge_sharing as sharing
+    return _jsonable(sharing.list_inbox(_db(), user_id))
+
+
+@router.post("/me/challenge-shares/{share_id}/add")
+def add_shared_challenge(share_id: str, background: BackgroundTasks, user_id: str = Depends(get_current_user)):
+    """A server-side copy, like adding from the catalog (410 when it's no longer available)."""
+    import challenge_sharing as sharing
+    check_rate_limit(user_id, "challenge_add")
+    db = _db()
+    before = db.user_challenges.count_documents({"userId": user_id})
+    try:
+        instance = sharing.add(db, user_id, share_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    if db.user_challenges.count_documents({"userId": user_id}) > before:
+        background.add_task(_notify_creator(db, "added", instance.get("sourceCreatorId"), user_id,
+                                            instance.get("challengeId"), instance.get("title", "")))
+    return _jsonable({"instance": cs.public_instance(db, instance)})
+
+
+@router.post("/me/challenge-shares/{share_id}/dismiss")
+def dismiss_shared_challenge(share_id: str, user_id: str = Depends(get_current_user)):
+    import challenge_sharing as sharing
+    try:
+        sharing.dismiss(_db(), user_id, share_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return {"success": True}
+
+
+# ======================== NOTIFICATION SWITCHES (server side) ========================
+
+@router.get("/me/notification-settings")
+def get_notification_settings(user_id: str = Depends(get_current_user)):
+    import notification_prefs as prefs
+    return prefs.get(_db(), user_id)
+
+
+@router.patch("/me/notification-settings")
+def update_notification_settings(changes: dict = Body(...), user_id: str = Depends(get_current_user)):
+    """{"teamUpdates": false, ...}: only the known switches, only true/false."""
+    import notification_prefs as prefs
+    try:
+        return prefs.update(_db(), user_id, changes)
+    except prefs.PrefsError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)

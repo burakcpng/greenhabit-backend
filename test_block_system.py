@@ -148,7 +148,7 @@ def db():
     mock_db.follows = MockCollection()
     mock_db.users = MockCollection()
     mock_db.user_profiles = MockCollection()
-    mock_db.task_shares = MockCollection()
+    mock_db.challenge_shares = MockCollection()
     return mock_db
 
 
@@ -275,13 +275,13 @@ class TestBlockUser:
         assert "user_b" in user.get("blockedUsers", [])
     
     def test_pending_shares_cancelled(self, db):
-        """Blocking should cancel pending task shares between the users."""
-        db.task_shares.insert_one({
+        """Blocking dismisses pending challenge shares between the users."""
+        db.challenge_shares.insert_one({
             "senderId": "user_a",
             "recipientId": "user_b",
             "status": "pending"
         })
-        db.task_shares.insert_one({
+        db.challenge_shares.insert_one({
             "senderId": "user_b",
             "recipientId": "user_a",
             "status": "pending"
@@ -289,8 +289,8 @@ class TestBlockUser:
         
         block_user(db, "user_a", "user_b")
         
-        for share in db.task_shares.docs:
-            assert share["status"] == "cancelled"
+        for share in db.challenge_shares.docs:
+            assert share["status"] == "dismissed"
     
     def test_mutual_block(self, db):
         """Both users block each other — two separate docs, both directions blocked."""

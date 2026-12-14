@@ -115,17 +115,9 @@ def block_user(db, blocker_id: str, blocked_id: str) -> Dict:
         upsert=True
     )
 
-    # Remove any pending task shares between the two users
-    db.task_shares.update_many(
-        {
-            "status": "pending",
-            "$or": [
-                {"senderId": blocker_id, "recipientId": blocked_id},
-                {"senderId": blocked_id, "recipientId": blocker_id}
-            ]
-        },
-        {"$set": {"status": "cancelled", "updatedAt": datetime.utcnow()}}
-    )
+    # Pending challenge shares between the two go away
+    import challenge_sharing
+    challenge_sharing.dismiss_between(db, blocker_id, blocked_id)
 
     return {"success": True, "message": "User blocked successfully"}
 

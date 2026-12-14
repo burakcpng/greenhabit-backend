@@ -171,9 +171,12 @@ def test_add_as_is_copies_the_source_and_tells_the_suggester(world):
     assert challenge["title"] == "Swim in the lake" and challenge["points"] == 5
     assert challenge["templateId"] == cid
     assert challenge["suggestedByName"] == "Member Person" and challenge["suggestedBy"] == world["member"]
-    assert world["pushes"] == [(world["member"], "Suggestion added", "Your challenge was added to Kapr!",
-                                {"type": "team_suggestion_added", "teamId": world["team"],
-                                 "challengeId": challenge["id"]})]
+    assert (world["member"], "Suggestion added", "Your challenge was added to Kapr!",
+            {"type": "team_suggestion_added", "teamId": world["team"],
+             "challengeId": challenge["id"]}) in world["pushes"]
+    # Everyone else on the team (not the admin who added it, not the suggester) hears of the new challenge.
+    others = {p[0] for p in world["pushes"] if p[1] == "New team challenge"}
+    assert world["member"] not in others and world["admin"] not in others and world["other"] in others
     assert status(world, cid)["status"] == "onTeam"
     assert pending(world).json()["count"] == 0
     # Members see "Suggested by" on the team list too.

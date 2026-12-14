@@ -34,7 +34,8 @@ RATE_LIMITS = {
     "team_join": {"requests": 10, "window_seconds": 3600},         # join-code attempts/hour (guessing)
     "team_suggestion": {"requests": 20, "window_seconds": 3600},   # suggest-to-team requests/hour (M7c; 2/day is enforced separately)
     "team_join_code_manage": {"requests": 30, "window_seconds": 3600},  # regenerate/disable/hour
-    "like": {"requests": 60, "window_seconds": 3600},              # 60 likes/hour
+    "like": {"requests": 60, "window_seconds": 3600},
+    "challenge_share": {"requests": 30, "window_seconds": 3600},   # share requests/hour (each up to 20 people)              # 60 likes/hour
     "report": {"requests": 5, "window_seconds": 3600},             # 5 reports/hour
 }
 

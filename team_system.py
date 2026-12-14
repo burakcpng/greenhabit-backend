@@ -24,7 +24,7 @@ VALID_ROLES = set(ROLE_HIERARCHY.keys())
 
 DEFAULT_TEAM_SETTINGS = {
     "whoCanInvite": "moderator",       # minimum role to invite members
-    "whoCanShareTasks": "moderator",   # minimum role to share tasks
+    "whoCanShareTasks": "moderator",   # minimum role to share challenges with the team
     "whoCanRemoveMembers": "admin",    # minimum role to kick members
     "whoCanChangeSettings": "admin",   # minimum role to modify these settings
     "whoCanManageChallenges": "admin", # minimum role to create/edit/hide/reorder team challenges
@@ -144,7 +144,7 @@ def create_team(db, creator_id: str, team_name: str, description: str = "", icon
     
     # Get creator profile
     creator_profile = db.user_profiles.find_one({"userId": creator_id})
-    creator_name = creator_profile.get("displayName", "GreenHabit User") if creator_profile else "GreenHabit User"
+    creator_name = creator_profile.get("displayName", "Anonymous") if creator_profile else "Anonymous"
     
     # Create team
     team_id = str(uuid.uuid4())
@@ -220,7 +220,7 @@ def get_my_team(db, user_id: str) -> Optional[Dict]:
     # ✅ FIX: Fetch creator's current displayName (not cached value)
     creator_profile = db.user_profiles.find_one({"userId": team["creatorId"]})
     if creator_profile:
-        team["creatorName"] = creator_profile.get("displayName", "GreenHabit User")
+        team["creatorName"] = creator_profile.get("displayName", "Anonymous")
     
     team = sanitize_team_doc(team)
     team["myRole"] = membership["role"]
@@ -335,7 +335,7 @@ def get_team_members(db, team_id: str) -> List[Dict]:
 
         member = {
             "userId": m["userId"],
-            "displayName": user_profile.get("displayName", "GreenHabit User") if user_profile else "GreenHabit User",
+            "displayName": user_profile.get("displayName", "Anonymous") if user_profile else "Anonymous",
             "role": m["role"],
             "canShareTasks": m.get("canShareTasks", False),
             "joinedAt": m["joinedAt"].isoformat() + "Z" if m.get("joinedAt") else None,
@@ -462,7 +462,7 @@ def invite_to_team(db, team_id: str, inviter_id: str, invitee_id: str) -> Dict:
     
     # Get inviter name
     inviter_profile = db.user_profiles.find_one({"userId": inviter_id})
-    inviter_name = inviter_profile.get("displayName", "GreenHabit User") if inviter_profile else "GreenHabit User"
+    inviter_name = inviter_profile.get("displayName", "Anonymous") if inviter_profile else "Anonymous"
     
     # Validate invitee exists
     invitee_profile = db.user_profiles.find_one({"userId": invitee_id})
@@ -502,7 +502,7 @@ def get_pending_invitations(db, user_id: str) -> List[Dict]:
     for inv in invitations:
         # ✅ FIX: Fetch latest inviter profile
         inviter_profile = db.user_profiles.find_one({"userId": inv["inviterId"]})
-        inviter_name = inviter_profile.get("displayName", "GreenHabit User") if inviter_profile else "GreenHabit User"
+        inviter_name = inviter_profile.get("displayName", "Anonymous") if inviter_profile else "Anonymous"
         
         result.append({
             "id": inv["id"],
@@ -622,160 +622,6 @@ def reject_invitation(db, invitation_id: str, user_id: str) -> Dict:
     return {"success": True, "message": "Invitation rejected"}
 
 
-# ======================== TEAM TASK SHARING ========================
-
-async def share_task_to_team(db, team_id: str, sender_id: str, task_data: Dict) -> Dict:
-    """Share a task to all team members (requires share_tasks permission)"""
-    team = db.teams.find_one({"id": team_id})
-    if not team:
-        return {"success": False, "message": "Team not found"}
-    
-    # RBAC: Check share_tasks permission via PermissionManager
-    if not PermissionManager.can_perform(db, team_id, sender_id, "share_tasks"):
-        return {"success": False, "message": "You don't have permission to share tasks"}
-    
-    # Get sender name
-    sender_profile = db.user_profiles.find_one({"userId": sender_id})
-    sender_name = sender_profile.get("displayName", "GreenHabit User") if sender_profile else "GreenHabit User"
-    
-    # Get all team members except sender
-    members = list(db.team_members.find({"teamId": team_id, "userId": {"$ne": sender_id}}))
-    
-    if not members:
-        return {"success": False, "message": "No other members in the team"}
-    
-    task_share_id = str(uuid.uuid4())
-    shares_created = 0
-    
-    for member in members:
-        share_doc = {
-            "id": str(uuid.uuid4()),
-            "groupShareId": task_share_id,  # Groups all shares from same action
-            "teamId": team_id,
-            "teamName": team["name"],
-            "senderId": sender_id,
-            "senderName": sender_name,
-            "recipientId": member["userId"],
-            "taskTitle": task_data.get("title", ""),
-            "taskDetails": task_data.get("details", ""),
-            "taskCategory": task_data.get("category", "other"),
-            "status": "pending",
-            "createdAt": datetime.utcnow(),
-            "updatedAt": datetime.utcnow()
-        }
-        db.team_task_shares.insert_one(share_doc)
-        shares_created += 1
-        
-        # TRIGGER PUSH NOTIFICATION (await instead of asyncio.run)
-        try:
-            from notification_system import send_push_notification
-            
-            await send_push_notification(
-                db, 
-                member["userId"], 
-                f"New Team Task from {sender_name}", 
-                f"Task: {task_data.get('title', 'Eco Task')} - Tap to view."
-            )
-        except Exception as e:
-            print(f"Failed to send push to member: {e}")
-    
-    return {
-        "success": True,
-        "message": f"Task shared with {shares_created} team members",
-        "shareId": task_share_id,
-        "recipientCount": shares_created
-    }
-
-
-def get_pending_team_tasks(db, user_id: str) -> List[Dict]:
-    """Get pending team task shares for a user"""
-    shares = list(db.team_task_shares.find({
-        "recipientId": user_id,
-        "status": "pending"
-    }).sort("createdAt", -1))
-    
-    result = []
-    for share in shares:
-        result.append({
-            "id": share["id"],
-            "teamId": share["teamId"],
-            "teamName": share["teamName"],
-            "senderId": share["senderId"],
-            "senderName": share["senderName"],
-            "taskTitle": share["taskTitle"],
-            "taskDetails": share["taskDetails"],
-            "taskCategory": share["taskCategory"],
-            "status": share["status"],
-            "createdAt": share["createdAt"].isoformat() + "Z" if share.get("createdAt") else None
-        })
-    
-    return result
-
-
-def accept_team_task(db, share_id: str, user_id: str) -> Dict:
-    """Accept a team task share"""
-    share = db.team_task_shares.find_one({"id": share_id})
-    if not share:
-        return {"success": False, "message": "Task share not found"}
-    
-    if share["recipientId"] != user_id:
-        return {"success": False, "message": "Not authorized"}
-    
-    if share["status"] != "pending":
-        return {"success": False, "message": f"Task share already {share['status']}"}
-    
-    # Create task for recipient
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    
-    task_doc = {
-        "id": str(uuid.uuid4()),
-        "userId": user_id,
-        "title": share["taskTitle"],
-        "details": share["taskDetails"],
-        "category": share["taskCategory"],
-        "date": today,
-        "isCompleted": False,
-        "createdAt": datetime.utcnow(),
-        "updatedAt": datetime.utcnow(),
-        "sharedBy": share["senderId"],
-        "sharedByTeam": share["teamId"]
-    }
-    
-    db.tasks.insert_one(task_doc)
-    
-    # Update share status
-    db.team_task_shares.update_one(
-        {"id": share_id},
-        {"$set": {"status": "accepted", "updatedAt": datetime.utcnow()}}
-    )
-    
-    return {
-        "success": True,
-        "message": "Task accepted and added to your list",
-        "taskId": task_doc["id"]
-    }
-
-
-def reject_team_task(db, share_id: str, user_id: str) -> Dict:
-    """Reject a team task share"""
-    share = db.team_task_shares.find_one({"id": share_id})
-    if not share:
-        return {"success": False, "message": "Task share not found"}
-    
-    if share["recipientId"] != user_id:
-        return {"success": False, "message": "Not authorized"}
-    
-    if share["status"] != "pending":
-        return {"success": False, "message": f"Task share already {share['status']}"}
-    
-    db.team_task_shares.update_one(
-        {"id": share_id},
-        {"$set": {"status": "rejected", "updatedAt": datetime.utcnow()}}
-    )
-    
-    return {"success": True, "message": "Team task share rejected"}
-
-
 # ======================== TEAM STATS & LEADERBOARD ========================
 
 def get_team_stats(db, team_id: str) -> Dict:
@@ -819,7 +665,7 @@ def get_team_leaderboard(db, team_id: str) -> List[Dict]:
         user_profile = db.user_profiles.find_one({"userId": m["userId"]})
         leaderboard.append({
             "userId": m["userId"],
-            "displayName": user_profile.get("displayName", "GreenHabit User") if user_profile else "GreenHabit User",
+            "displayName": user_profile.get("displayName", "Anonymous") if user_profile else "Anonymous",
             "role": m["role"],
             **member_activity_since_joining(db, m),
         })
@@ -985,7 +831,7 @@ def transfer_ownership(db, team_id: str, creator_id: str, new_owner_id: str) -> 
     
     # Update team's creatorId field
     new_owner_profile = db.user_profiles.find_one({"userId": new_owner_id})
-    new_owner_name = new_owner_profile.get("displayName", "GreenHabit User") if new_owner_profile else "GreenHabit User"
+    new_owner_name = new_owner_profile.get("displayName", "Anonymous") if new_owner_profile else "Anonymous"
     
     db.teams.update_one(
         {"id": team_id},
@@ -1038,11 +884,6 @@ def ensure_team_indexes(db):
         db.team_invitations.create_index([("id", 1)], unique=True)
         db.team_invitations.create_index([("inviteeId", 1), ("status", 1)])
         db.team_invitations.create_index([("teamId", 1)])
-        
-        # Team task shares collection
-        db.team_task_shares.create_index([("id", 1)], unique=True)
-        db.team_task_shares.create_index([("recipientId", 1), ("status", 1)])
-        db.team_task_shares.create_index([("teamId", 1)])
         
         print("✅ Team system indexes created")
     except Exception as e:
