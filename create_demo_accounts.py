@@ -15,8 +15,17 @@ Neither account is a moderator: the reviewer must see what any user sees
 Idempotent: stable ids, safe to run again (an existing password is replaced
 by the new DEMO_PASSWORD). Run scripts/seed_challenges.py --confirm first.
 
+The ids end in -002: the -001 accounts used a password that leaked, and a
+session token is a signed user id, so new ids keep any token issued to the old
+accounts from ever matching an account again. If an account with a demo email
+but another id still exists, the script stops: remove it first
+(remove_demo_accounts.py --confirm).
+
+Dry run by default (checks everything, writes nothing); --confirm writes.
+
 Usage (DEMO_PASSWORD is required, at least 12 characters; it is never printed):
-    MONGO_URL="..." DB_NAME="GreenHabit_db" DEMO_PASSWORD="..." python3 create_demo_accounts.py
+    MONGO_URL="..." DB_NAME="GreenHabit_db" DEMO_PASSWORD="..." python3 create_demo_accounts.py            # dry run
+    MONGO_URL="..." DB_NAME="GreenHabit_db" DEMO_PASSWORD="..." python3 create_demo_accounts.py --confirm  # write
 """
 
 import os
@@ -27,7 +36,7 @@ from typing import Dict, List, Optional
 MIN_PASSWORD_LENGTH = 12
 
 REVIEWER = {
-    "userId": "demo-reviewer-001", "email": "reviewer@greenhabit.app",
+    "userId": "demo-reviewer-002", "email": "reviewer@greenhabit.app",
     "username": "eco_reviewer", "displayName": "App Review", "createdDaysAgo": 30,
     "completed": [f"G{i}" for i in range(1, 9)],          # 8 completed catalog challenges
     "active": ["G9", "G10", "G11"],                         # on the list, G9 planned today
@@ -44,7 +53,7 @@ REVIEWER = {
 }
 
 EXPLORER = {
-    "userId": "demo-explorer-001", "email": "demouser@greenhabit.app",
+    "userId": "demo-explorer-002", "email": "demouser@greenhabit.app",
     "username": "green_explorer", "displayName": "Demo Explorer", "createdDaysAgo": 20,
     "completed": [f"G{i}" for i in range(12, 17)],
     "active": [],
@@ -181,21 +190,64 @@ def upsert_account(db, account: Dict, password_hash: str, now: datetime) -> Dict
             "active": len(account["active"]), "tasks": len(account["tasks"]), "own": own}
 
 
+def plan(db) -> List[str]:
+    """What --confirm would do, and why it can't. Reads only. Problems start with "STOP"."""
+    lines = []
+    for account in (REVIEWER, EXPLORER):
+        existing = db.users.find_one({"email": account["email"]}, {"userId": 1})
+        if existing and existing.get("userId") != account["userId"]:
+            lines.append(f"STOP: {account['email']} belongs to {existing.get('userId')}, not {account['userId']}. "
+                         "Run remove_demo_accounts.py --confirm first.")
+        elif existing:
+            lines.append(f"update {account['email']} ({account['userId']}): new password, content kept as is")
+        else:
+            lines.append(f"create {account['email']} ({account['userId']}): {len(account['completed'])} completed, "
+                         f"{len(account['active'])} active, {len(account['tasks'])} tasks, "
+                         f"{len(account['own'])} community challenges")
+    keys = [k for account in (REVIEWER, EXPLORER) for k in account["completed"] + account["active"]]
+    missing = [k for k in keys if not db.challenges.find_one({"scope": "global", "seedKey": k}, {"_id": 1})]
+    if missing:
+        lines.append(f"STOP: catalog challenges missing ({', '.join(missing[:5])}…): "
+                     "run scripts/seed_challenges.py --confirm first.")
+    return lines
+
+
 def main(db, password: str, now: Optional[datetime] = None, rounds: int = 12) -> List[Dict]:
     import bcrypt
+    problems = [line for line in plan(db) if line.startswith("STOP")]
+    if problems:
+        raise SystemExit("\n".join(problems) + "\nNothing was written.")
     now = now or datetime.utcnow()
     password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=rounds)).decode("utf-8")
     return [upsert_account(db, account, password_hash, now) for account in (REVIEWER, EXPLORER)]
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Create the App Store review demo accounts.")
+    parser.add_argument("--confirm", action="store_true", help="write (default: dry run)")
+    args = parser.parse_args()
     password = require_password(dict(os.environ))
     if not os.getenv("MONGO_URL"):
         sys.exit("MONGO_URL is not set. Nothing was written.")
     import certifi
     from pymongo import MongoClient
-    client = MongoClient(os.environ["MONGO_URL"], serverSelectionTimeoutMS=10000, tlsCAFile=certifi.where())
+    url = os.environ["MONGO_URL"]
+    # Atlas (mongodb+srv, TLS) gets certifi's CA list; a local plain MongoDB gets none.
+    uses_tls = url.startswith("mongodb+srv://") or "tls=true" in url.lower() or "ssl=true" in url.lower()
+    client = MongoClient(url, serverSelectionTimeoutMS=10000, **({"tlsCAFile": certifi.where()} if uses_tls else {}))
     database = client[os.getenv("DB_NAME", "GreenHabit_db")]
+    from urllib.parse import urlsplit
+    print(f"Target: host {urlsplit(os.environ['MONGO_URL']).hostname or '(unknown host)'}, "
+          f"database '{database.name}'")   # never the user name or password in the URL
+    lines = plan(database)
+    for line in lines:
+        print(f"  {line}")
+    if any(line.startswith("STOP") for line in lines):
+        sys.exit("\n".join(l for l in lines if l.startswith("STOP")) + "\nNothing was written.")
+    if not args.confirm:
+        print("\nDry run: nothing written. DEMO_PASSWORD is long enough (not printed). Add --confirm to write.")
+        sys.exit(0)
     for result in main(database, password):
         print(f"✅ {result['email']}: {result['points']} points, {result['completed']} completed, "
               f"{result['active']} active, {result['tasks']} tasks, community challenges: {len(result['own'])}")

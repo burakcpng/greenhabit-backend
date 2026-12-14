@@ -557,8 +557,14 @@ def email_login(payload: EmailLoginPayload, request: Request):
         bcrypt.checkpw(payload.password.encode("utf-8"), _DUMMY_HASH)
         raise HTTPException(status_code=401, detail=_GENERIC_401)
 
-    stored_hash = user.get("passwordHash", "").encode("utf-8")
-    if not bcrypt.checkpw(payload.password.encode("utf-8"), stored_hash):
+    stored_hash = (user.get("passwordHash") or "").encode("utf-8")
+    try:
+        valid = bool(stored_hash) and bcrypt.checkpw(payload.password.encode("utf-8"), stored_hash)
+    except ValueError:                      # a malformed hash: a refusal, never a 500
+        valid = False
+    if not stored_hash:
+        bcrypt.checkpw(payload.password.encode("utf-8"), _DUMMY_HASH)   # same timing as a wrong password
+    if not valid:
         raise HTTPException(status_code=401, detail=_GENERIC_401)
 
     db.users.update_one({"userId": user["userId"]}, {"$set": {"lastLogin": datetime.utcnow()}})

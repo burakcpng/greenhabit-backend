@@ -1,80 +1,72 @@
 #!/usr/bin/env bash
-# Post-deploy + post-seed verification for Apple review demo accounts.
-# Run after: (1) Render redeploys server.py, (2) create_demo_accounts.py runs.
+# Checks the App Store review demo accounts against a live server (v2).
+# Run after create_demo_accounts.py --confirm. Reads only, except one task
+# that the profanity filter must refuse (so nothing is created).
 #
-# Usage:  bash verify_demo_accounts.sh
+# Usage:  DEMO_PASSWORD=... bash verify_demo_accounts.sh
+#         GH_BASE_URL=http://127.0.0.1:8000/api DEMO_PASSWORD=... bash verify_demo_accounts.sh   (local)
+#
+# Never prints the password or the session token; the password is sent from
+# Python (stdin/environment), not on a command line other processes can see.
 
 set -euo pipefail
-BASE="https://greenhabit-backend.onrender.com/api"
-: "${DEMO_PASSWORD:?Set DEMO_PASSWORD (the one used with create_demo_accounts.py)}"
+: "${DEMO_PASSWORD:?Set DEMO_PASSWORD (the one used with create_demo_accounts.py --confirm)}"
+export GH_BASE_URL="${GH_BASE_URL:-https://greenhabit-backend.onrender.com/api}"
 
-pass() { echo "  ✅ $1"; }
-fail() { echo "  ❌ $1"; }
+python3 - <<'PY'
+import json, os, sys, urllib.error, urllib.request
 
-echo ""
-echo "=== Step 1: Login as reviewer@greenhabit.app ==="
-RESPONSE=$(curl -s -X POST "$BASE/auth/email-login" \
-  -H "Content-Type: application/json" \
-  -d "{\"email\":\"reviewer@greenhabit.app\",\"password\":\"$DEMO_PASSWORD\"}")
-echo "$RESPONSE" | python3 -m json.tool
+BASE = os.environ["GH_BASE_URL"]
+failures = 0
 
-TOKEN=$(echo "$RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])" 2>/dev/null || true)
-if [ -z "$TOKEN" ]; then
-  fail "Login failed — cannot continue"; exit 1
-fi
-pass "Login OK — token obtained"
 
-echo ""
-echo "=== Step 2: Own profile (level must be non-null, guard does not fire) ==="
-OWN=$(curl -s "$BASE/social/profile" -H "Authorization: Bearer $TOKEN")
-LEVEL=$(echo "$OWN" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('level','MISSING'))")
-if [ "$LEVEL" != "MISSING" ] && [ "$LEVEL" != "null" ]; then
-  pass "Own profile OK — level=$LEVEL (guard won't throw privateProfile)"
-else
-  fail "Own profile missing level field — Bug 1 fix may have regressed"
-fi
+def call(method, path, body=None, token=None):
+    request = urllib.request.Request(
+        BASE + path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json",
+                 **({"Authorization": f"Bearer {token}"} if token else {})})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.status, json.loads(response.read() or b"null")
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read() or b"null")
+        except ValueError:
+            return error.code, None
 
-echo ""
-echo "=== Step 3: Public profile — view demo-explorer-001 without following ==="
-EXPLORER=$(curl -s "$BASE/users/demo-explorer-001/profile" -H "Authorization: Bearer $TOKEN")
-IS_PRIVATE=$(echo "$EXPLORER" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('isPrivate','absent'))")
-EXP_LEVEL=$(echo "$EXPLORER" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('level','MISSING'))")
 
-if [ "$EXP_LEVEL" != "MISSING" ] && [ "$IS_PRIVATE" != "True" ] && [ "$IS_PRIVATE" != "true" ]; then
-  pass "Public profile OK — full profile returned to a normal user, level=$EXP_LEVEL"
-elif [ "$IS_PRIVATE" = "True" ] || [ "$IS_PRIVATE" = "true" ]; then
-  fail "Got the privacy stub: demo-explorer-001 is not public"
-  echo "  Hint: Re-run create_demo_accounts.py against production DB then retry."
-else
-  fail "Unexpected response: isPrivate=$IS_PRIVATE level=$EXP_LEVEL"
-  echo "$EXPLORER" | python3 -m json.tool
-fi
+def check(ok, text):
+    global failures
+    print(f"  {'✅' if ok else '❌'} {text}")
+    failures += 0 if ok else 1
 
-echo ""
-echo "=== Step 4: Profanity filter — must return HTTP 422 (not 500) ==="
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/tasks" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"title":"fucking save energy","details":"eco task","category":"Energy","estimatedImpact":"Saves 1kg CO2","date":"2026-05-31"}')
-if [ "$HTTP_CODE" = "422" ]; then
-  pass "Profanity filter returns HTTP 422"
-elif [ "$HTTP_CODE" = "500" ]; then
-  fail "Profanity filter still returning HTTP 500 — server.py not redeployed yet"
-else
-  fail "Unexpected HTTP $HTTP_CODE from profanity test"
-fi
 
-echo ""
-echo "=== Step 5: Category validation — must return HTTP 422 ==="
-CAT_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/tasks" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"title":"Test task","details":"d","category":"INVALID_HACK","estimatedImpact":"Saves 1kg CO2","date":"2026-05-31"}')
-if [ "$CAT_CODE" = "422" ]; then
-  pass "Category validation returns HTTP 422"
-else
-  fail "Category validation returned HTTP $CAT_CODE (expected 422)"
-fi
+print(f"Server: {BASE}")
+status, body = call("POST", "/auth/email-login",
+                    {"email": "reviewer@greenhabit.app", "password": os.environ["DEMO_PASSWORD"]})
+token = (body or {}).get("token") if status == 200 else None
+check(bool(token), f"reviewer@greenhabit.app signs in (HTTP {status}; token not shown)")
+if not token:
+    sys.exit(1)
+check((body or {}).get("userId") == "demo-reviewer-002", f"it is the new account (userId {(body or {}).get('userId')})")
 
-echo ""
-echo "=== All checks complete ==="
+status, profile = call("GET", "/social/profile", token=token)
+check(status == 200 and (profile or {}).get("displayName") == "App Review", f"own profile loads (HTTP {status})")
+
+status, mine = call("GET", "/me/challenges?status=completed", token=token)
+items = mine.get("challenges", mine) if isinstance(mine, dict) else (mine or [])
+check(status == 200 and len(items) == 8, f"8 completed challenges (HTTP {status}, got {len(items)})")
+
+status, other = call("GET", "/users/demo-explorer-002/profile", token=token)
+check(status == 200 and not (other or {}).get("isPrivate"), f"Demo Explorer's profile is public (HTTP {status})")
+
+status, _ = call("POST", "/tasks", {"title": "fucking test", "details": "", "category": "physical"}, token=token)
+check(status == 422, f"the profanity filter refuses a bad task title (HTTP {status}, expected 422)")
+
+status, _ = call("POST", "/auth/email-login", {"email": "reviewer@greenhabit.app", "password": "wrong-password-123"})
+check(status == 401, f"a wrong password is refused (HTTP {status})")
+
+print("\nAll checks passed." if failures == 0 else f"\n{failures} check(s) failed.")
+sys.exit(1 if failures else 0)
+PY

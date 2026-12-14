@@ -100,3 +100,12 @@ def test_an_unreachable_database_never_lets_a_request_through(world, monkeypatch
 
 def test_public_pages_need_no_account(world):
     assert world["client"].get("/healthz").status_code == 200
+
+
+def test_an_email_account_without_a_usable_password_hash_is_refused_not_a_500(world):
+    for broken in (None, "", "not-a-bcrypt-hash"):
+        world["db"].users.update_one({"userId": world["user"]}, {"$set": {
+            "email": "mia@example.com", "auth_type": "email", "passwordHash": broken}})
+        response = world["client"].post("/api/auth/email-login",
+                                        json={"email": "mia@example.com", "password": "whatever-123"})
+        assert response.status_code == 401, (broken, response.status_code)
