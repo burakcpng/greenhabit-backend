@@ -91,6 +91,16 @@ def total_points(db, user_id: str, since: Optional[datetime] = None) -> int:
     return int(result[0]["total"]) if result else 0
 
 
+def last_entry_at(db, user_id: str, since: Optional[datetime] = None) -> Optional[datetime]:
+    """When the user's total last changed (since `since`): the moment they
+    reached the points they have now. None without entries."""
+    match = {"userId": user_id}
+    if since is not None:
+        match["createdAt"] = {"$gte": since}
+    doc = db.points_ledger.find_one(match, sort=[("createdAt", -1)])
+    return doc.get("createdAt") if doc else None
+
+
 def totals_by_user(db, user_ids: Optional[Iterable[str]] = None) -> Dict[str, int]:
     """{userId: total} for the given users (or everyone with entries)."""
     match = {}

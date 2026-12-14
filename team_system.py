@@ -749,7 +749,7 @@ def get_team_leaderboard(db, team_id: str, period: str = "all", now: Optional[da
     challengesCompletedSinceJoining are always all time. Banned users are hidden.
     """
     from challenge_system import count_completed
-    from points_ledger import total_points
+    from points_ledger import total_points, last_entry_at
     from social_system import get_banned_user_ids
     if period not in LEADERBOARD_PERIODS:
         raise ValueError(period)
@@ -768,8 +768,10 @@ def get_team_leaderboard(db, team_id: str, period: str = "all", now: Optional[da
             points = total_points(db, m["userId"], since=since)
             completed = count_completed(db, m["userId"], since=since)
         else:
+            since = m.get("joinedAt")
             points = activity["pointsSinceJoining"]
             completed = activity["challengesCompletedSinceJoining"]
+        reached = last_entry_at(db, m["userId"], since=since) if points else None
         leaderboard.append({
             "userId": m["userId"],
             "displayName": user_profile.get("displayName", "Anonymous") if user_profile else "Anonymous",
@@ -777,11 +779,22 @@ def get_team_leaderboard(db, team_id: str, period: str = "all", now: Optional[da
             **activity,
             "points": points,
             "challengesCompleted": completed,
+            "_reached": reached,
         })
 
-    leaderboard.sort(key=lambda x: (-x["points"], x["displayName"].lower()))
+    # Equal points share a rank (#2, #2, then #4); among them, whoever reached
+    # the points first is listed first.
+    far = datetime.max.replace(tzinfo=None)
+    def reached_key(entry):
+        when = entry["_reached"]
+        return when.replace(tzinfo=None) if when else far
+    leaderboard.sort(key=lambda x: (-x["points"], reached_key(x), x["displayName"].lower()))
     for i, entry in enumerate(leaderboard):
-        entry["rank"] = i + 1
+        previous = leaderboard[i - 1] if i else None
+        entry["rank"] = previous["rank"] if previous and previous["points"] == entry["points"] else i + 1
+    for entry in leaderboard:
+        when = entry.pop("_reached")
+        entry["reachedAt"] = when.isoformat() if when else None
     return leaderboard
 
 

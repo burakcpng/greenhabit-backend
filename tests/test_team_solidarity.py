@@ -304,6 +304,21 @@ def test_this_month_counts_from_joining(world):
     assert entry["points"] == 0
 
 
+def test_equal_points_share_a_rank_first_to_reach_them_first(world):
+    db = world["db"]
+    db.team_members.update_many({"teamId": world["team"]}, {"$set": {"joinedAt": datetime(2020, 1, 1)}})
+    ledger(world, "mia", 9, datetime(2029, 1, 1), "m")
+    ledger(world, "ben", 4, datetime(2029, 1, 3), "b")           # reached 4 later
+    ledger(world, "admin", 1, datetime(2029, 1, 1), "a1")
+    ledger(world, "admin", 3, datetime(2029, 1, 2), "a2")        # reached 4 first
+    board = call(world, "mia", "get", f"/teams/{world['team']}/leaderboard").json()["leaderboard"]
+    ranks = [(e["userId"], e["rank"], e["points"]) for e in board]
+    assert ranks[:3] == [(world["mia"], 1, 9), (world["admin"], 2, 4), (world["ben"], 2, 4)]
+    assert [e["rank"] for e in board[3:]] == [4] * (len(board) - 3), "nobody else has points: all #4"
+    assert board[1]["reachedAt"].startswith("2029-01-02")
+    assert board[3]["reachedAt"] is None
+
+
 # ======================== ALUMNI ========================
 
 def alumni(world, who="admin"):
