@@ -432,3 +432,35 @@ def test_pin_rules(world):
     assert call(world, "mia", "get", "/teams/my").json()["team"]["challengeOfTheWeek"] is None, "hidden = not shown"
     assert world["db"].teams.find_one({"id": world["team"]})["pinnedChallengeId"] is None
     assert pin(world, cid).status_code == 409
+
+
+# ======================== WEEKLY SUMMARY ENDPOINT (scheduled caller) ========================
+
+SECRET = "s" * 40
+
+
+def test_the_cron_endpoint_is_off_without_a_secret(world, monkeypatch):
+    monkeypatch.delenv("CRON_SECRET", raising=False)
+    assert world["client"].post("/api/internal/weekly-team-summaries",
+                                headers={"X-Cron-Secret": SECRET}).status_code == 404
+    monkeypatch.setenv("CRON_SECRET", "too-short")
+    assert world["client"].post("/api/internal/weekly-team-summaries",
+                                headers={"X-Cron-Secret": "too-short"}).status_code == 404, "under 32 counts as unset"
+
+
+def test_the_cron_endpoint_needs_the_secret_and_sends_once(world, monkeypatch):
+    monkeypatch.setenv("CRON_SECRET", SECRET)
+    db = world["db"]
+    _, start, _ = team_feed.last_week(datetime.utcnow())
+    team_feed.record(db, world["team"], "challenge_completed", world["mia"], {"points": 3}, start + timedelta(hours=2))
+    client = world["client"]
+    assert client.post("/api/internal/weekly-team-summaries").status_code == 403
+    assert client.post("/api/internal/weekly-team-summaries", headers={"X-Cron-Secret": "x" * 40}).status_code == 403
+    assert db.team_weekly_summaries.count_documents({}) == 0
+    world["pushes"].clear()
+    response = client.post("/api/internal/weekly-team-summaries", headers={"X-Cron-Secret": SECRET})
+    assert response.status_code == 202 and response.json()["started"] is True
+    sent = [p for p in world["pushes"] if p[1] == "Your team's week"]
+    assert len(sent) == 4
+    assert client.post("/api/internal/weekly-team-summaries", headers={"X-Cron-Secret": SECRET}).status_code == 202
+    assert len([p for p in world["pushes"] if p[1] == "Your team's week"]) == 4, "once per team and week"

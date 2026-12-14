@@ -8,7 +8,7 @@ blocking pymongo calls never block the event loop.
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field, StrictInt
 
 import challenge_system as cs
@@ -783,3 +783,37 @@ def mute_team(team_id: str, payload: MutePayload, user_id: str = Depends(get_cur
     if not db.team_members.find_one({"teamId": team_id, "userId": user_id}, {"_id": 1}):
         raise HTTPException(status_code=404, detail="Team not found")
     return {"muted": prefs.set_muted(db, user_id, team_id, payload.muted)}
+
+
+# ======================== WEEKLY TEAM SUMMARY (scheduled caller) ========================
+
+CRON_SECRET_MIN_LENGTH = 32
+
+
+def _cron_secret() -> str:
+    """CRON_SECRET from the environment; shorter than 32 characters counts as unset."""
+    import os
+    secret = os.getenv("CRON_SECRET", "")
+    return secret if len(secret) >= CRON_SECRET_MIN_LENGTH else ""
+
+
+@router.post("/internal/weekly-team-summaries", status_code=202)
+def run_weekly_team_summaries(background: BackgroundTasks,
+                              x_cron_secret: Optional[str] = Header(default=None)):
+    """
+    For a scheduled caller (e.g. a GitHub Actions schedule) when there is no
+    Render cron job. Off (404) unless CRON_SECRET is set; the caller sends it as
+    X-Cron-Secret. Sends last week's summary once per team and week, like
+    scripts/send_weekly_team_summaries.py --confirm; calling it again is harmless.
+    """
+    import hmac
+    import team_feed
+    secret = _cron_secret()
+    if not secret:
+        raise HTTPException(status_code=404, detail="Not found")
+    if not x_cron_secret or not hmac.compare_digest(x_cron_secret.encode(), secret.encode()):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    db = _db()
+    week, _, _ = team_feed.last_week(datetime.utcnow())
+    background.add_task(team_feed.send_all_weekly_summaries, db)
+    return {"started": True, "week": week}
