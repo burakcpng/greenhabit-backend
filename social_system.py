@@ -1190,7 +1190,7 @@ def handle_user_deletion_social(db, user_id: str) -> Dict:
     """
     try:
         # Delete social profile
-        profile_result = db.user_profiles.delete_one({"userId": user_id})
+        profile_result = db.user_profiles.delete_many({"userId": user_id})   # every copy, so none is left behind
         
         # Remove from followers/following
         follows_result = db.follows.delete_many({
@@ -1201,7 +1201,7 @@ def handle_user_deletion_social(db, user_id: str) -> Dict:
         })
         
         # Delete privacy settings
-        db.user_privacy.delete_one({"userId": user_id})
+        db.user_privacy.delete_many({"userId": user_id})
         
         return {
             "profile_deleted": profile_result.deleted_count,
