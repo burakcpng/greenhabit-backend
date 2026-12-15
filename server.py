@@ -2089,6 +2089,17 @@ def get_following_endpoint(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch following: {str(e)}")
 
+@api.get("/me/friends")
+def get_my_friends(user_id: str = Depends(get_current_user)):
+    """
+    2.1: the whole Friends screen in one request (friendship.py): friends and
+    teammates (my partners), people who follow me that I don't follow back, and
+    people I follow who don't follow me back. Never blocked, banned or deleted accounts.
+    """
+    import friendship
+    return friendship.overview(get_db(), user_id)
+
+
 # --- Privacy Settings Endpoints ---
 
 @api.get("/social/privacy")
