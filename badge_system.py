@@ -1,12 +1,12 @@
 """
 badge_system.py — v2 achievements ("badges"). They replace the 19 old ones.
 
-39 badges, none gives points:
+43 badges, none gives points:
   points_25 … points_1000      point milestones (points from the ledger)
-  cat_<category>_<tier>         8 categories × bronze/silver/gold at 1/5/15 completed challenges
+  cat_<category>_<tier>         9 categories × bronze/silver/gold at 1/5/15 completed challenges
   specials                      first challenge, first photo, 7/30-day streak, joined a team,
                                 first team challenge, a suggestion accepted, 10 likes on one of
-                                my challenges, 3 challenges in one day
+                                my challenges, 3 challenges in one day, first friend challenge (2.1)
 
 Storage: user_badges {userId, badgeId, unlockedAt (UTC)}, unique per user and
 badge. Once unlocked a badge stays (leaving the team or losing likes keeps it).
@@ -24,11 +24,12 @@ from typing import Dict, List, Optional
 
 POINT_MILESTONES = [25, 50, 100, 200, 500, 1000]
 CATEGORIES = ["physical", "night_nature_camping", "travel_culture", "social_home", "food_cooking",
-              "fun_games_performance", "calm_mental", "other"]
+              "fun_games_performance", "calm_mental", "friends", "other"]
 TIERS = [("bronze", 1), ("silver", 5), ("gold", 15)]
 SPECIALS = [
     ("first_challenge", 1), ("first_photo", 1), ("streak_7", 7), ("streak_30", 30), ("joined_team", 1),
     ("first_team_challenge", 1), ("suggestion_accepted", 1), ("likes_10", 10), ("three_in_a_day", 3),
+    ("first_friend_challenge", 1),
 ]
 
 # (id, target) in display order: milestones, categories, specials.
@@ -55,7 +56,7 @@ def progress(db, user_id: str) -> Dict[str, int]:
     points = points_ledger.total_points(db, user_id)
     completed = list(db.user_challenges.find(
         {"userId": user_id, "status": "completed"},
-        {"category": 1, "photoRef": 1, "sourceScope": 1, "completionLocalDate": 1}))
+        {"category": 1, "photoRef": 1, "sourceScope": 1, "completionLocalDate": 1, "friendChallengeId": 1}))
     by_category = Counter(c.get("category") for c in completed)
     per_day = Counter(c.get("completionLocalDate") for c in completed if c.get("completionLocalDate"))
     profile = db.user_profiles.find_one({"userId": user_id}, {"currentStreak": 1, "longestStreak": 1}) or {}
@@ -78,6 +79,8 @@ def progress(db, user_id: str) -> Dict[str, int]:
             {"suggesterId": user_id, "status": "accepted"}, limit=1),
         "likes_10": max(0, int(top_liked.get("likeCount") or 0)),
         "three_in_a_day": max(per_day.values(), default=0),
+        # 2.1: a confirmed friend challenge (the instance remembers its friendChallengeId)
+        "first_friend_challenge": sum(1 for c in completed if c.get("friendChallengeId")),
     })
     return values
 

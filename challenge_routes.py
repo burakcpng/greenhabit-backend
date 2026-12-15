@@ -36,14 +36,24 @@ def _jsonable(value):
 
 
 def _http(error: cs.ChallengeError) -> HTTPException:
-    return HTTPException(status_code=error.status_code, detail=error.detail)
+    exc = HTTPException(status_code=error.status_code, detail=error.detail)
+    if error.code:
+        exc.error_code = error.code          # server.py adds it to the body: {"detail", "code"}
+    return exc
+
+
+def _friend_features(x_client_features: Optional[str]) -> bool:
+    return cs.client_supports_friend_challenges(x_client_features)
 
 
 # ======================== CATALOG ========================
 
 @router.get("/challenges/categories")
-def get_challenge_categories(user_id: str = Depends(get_current_user)):
-    return {"categories": cs.categories_payload()}
+def get_challenge_categories(
+    user_id: str = Depends(get_current_user),
+    x_client_features: Optional[str] = Header(None),
+):
+    return {"categories": cs.categories_payload(friend_features=_friend_features(x_client_features))}
 
 
 @router.get("/challenges")
@@ -51,9 +61,11 @@ def get_challenges(
     category: Optional[str] = Query(None),
     scope: str = Query("all"),
     user_id: str = Depends(get_current_user),
+    x_client_features: Optional[str] = Header(None),
 ):
     try:
-        challenges = cs.list_challenges(_db(), user_id, category=category, scope=scope)
+        challenges = cs.list_challenges(_db(), user_id, category=category, scope=scope,
+                                        friend_features=_friend_features(x_client_features))
     except cs.ChallengeError as e:
         raise _http(e)
     return _jsonable({"challenges": challenges, "count": len(challenges)})

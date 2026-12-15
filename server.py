@@ -74,6 +74,10 @@ async def _http_exception_with_db_check(request: Request, exc: _StarletteHTTPExc
     if exc.status_code >= 500 and is_database_unavailable(exc):
         retry_after = (getattr(exc, "headers", None) or {}).get("Retry-After")
         return _db_unavailable_json(retry_after)
+    code = getattr(exc, "error_code", None)
+    if code:                                   # e.g. 409 {"detail": "...", "code": "requires_friend"}
+        return _JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "code": code},
+                             headers=getattr(exc, "headers", None))
     return await _default_http_exception_handler(request, exc)
 
 
@@ -657,10 +661,11 @@ def get_tasks(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch tasks: {str(e)}")
 
-# v2: tasks, habits, every share type and challenges use the same 8 categories.
+# v2: tasks, habits, every share type and challenges use the same categories.
+# 2.1: every one but "friends", which only the catalog's friend challenges use.
 from challenge_system import (
-    CATEGORY_KEYS as _CHALLENGE_CATEGORY_KEYS,
-    CHALLENGE_CATEGORIES as _CHALLENGE_CATEGORIES,
+    USER_CATEGORY_KEYS as _CHALLENGE_CATEGORY_KEYS,
+    USER_CATEGORIES as _CHALLENGE_CATEGORIES,
 )
 _ALLOWED_TASK_CATEGORIES = set(_CHALLENGE_CATEGORY_KEYS)
 

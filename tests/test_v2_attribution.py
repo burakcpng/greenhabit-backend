@@ -131,5 +131,6 @@ def test_nothing_private_is_added(world):
     bea = _by_id(c.get("/api/challenges", params={"scope": "user"}).json()["challenges"])[world["bea_challenge"]]
     allowed = {"id", "title", "description", "points", "category", "scope", "repeatable", "isAdded",
                "createdAt", "creatorId", "creatorName", "creatorHidden",
-               "likeCount", "addCount", "likedByMe"}     # M10: public counts, the viewer's own like
+               "likeCount", "addCount", "likedByMe",     # M10: public counts, the viewer's own like
+               "requiresFriend"}                         # 2.1: done with a friend (catalog flag)
     assert set(bea) <= allowed, set(bea) - allowed

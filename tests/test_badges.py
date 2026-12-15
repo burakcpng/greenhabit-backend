@@ -52,7 +52,7 @@ def client(monkeypatch, db, me):
 
 
 def catalog(db, category=None, n=0):
-    query = {"scope": "global"}
+    query = {"scope": "global", "requiresFriend": {"$ne": True}}       # friend ones can't be added solo
     if category:
         query["category"] = category
     return list(db.challenges.find(query).sort("seedKey", 1))[n]
@@ -83,11 +83,13 @@ def unlocked(db, user_id):
 
 # ---------------- catalog ----------------
 
-def test_thirty_nine_badges_in_display_order():
-    assert len(bs.BADGES) == 39 and len(set(bs.BADGE_IDS)) == 39
+def test_forty_three_badges_in_display_order():
+    assert len(bs.BADGES) == 43 and len(set(bs.BADGE_IDS)) == 43
     assert bs.BADGE_IDS[:6] == ["points_25", "points_50", "points_100", "points_200", "points_500", "points_1000"]
     assert bs.BADGE_IDS[6:9] == ["cat_physical_bronze", "cat_physical_silver", "cat_physical_gold"]
     assert dict(bs.BADGES)["cat_calm_mental_gold"] == 15
+    assert dict(bs.BADGES)["cat_friends_gold"] == 15 and dict(bs.BADGES)["first_friend_challenge"] == 1
+    assert bs.BADGE_IDS[-1] == "first_friend_challenge"
     assert [key for key, _ in cs.CHALLENGE_CATEGORIES] == bs.CATEGORIES, "same categories, same order"
 
 
@@ -237,11 +239,11 @@ def test_a_failing_check_never_breaks_the_action(db, me, monkeypatch):
 def test_badges_endpoint_lists_all_with_progress(db, me, client):
     add_and_complete(client, catalog(db, "physical")["id"], day="2030-01-01")
     body = client.get("/api/badges").json()
-    assert body["total"] == 39 and len(body["badges"]) == 39
+    assert body["total"] == 43 and len(body["badges"]) == 43
     assert body["unlockedCount"] == sum(b["unlocked"] for b in body["badges"]) >= 2
     first = next(b for b in body["badges"] if b["id"] == "first_challenge")
     assert first["unlocked"] and first["unlockedAt"] and first["current"] == first["target"] == 1
-    assert client.get("/api/achievements").json()["total"] == 39, "the old path serves badges"
+    assert client.get("/api/achievements").json()["total"] == 43, "the old path serves badges"
 
 
 def test_listing_catches_up_missed_unlocks(db, me, client):

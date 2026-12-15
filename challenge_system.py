@@ -29,10 +29,33 @@ CHALLENGE_CATEGORIES: List[Tuple[str, str]] = [
     ("food_cooking", "Food / Cooking"),
     ("fun_games_performance", "Fun / Games / Performance"),
     ("calm_mental", "Calm / Mental"),
+    ("friends", "With friends"),
     ("other", "Other"),
 ]
 CATEGORY_KEYS = frozenset(key for key, _ in CHALLENGE_CATEGORIES)
 DEFAULT_CATEGORY = "other"
+
+# 2.1: "friends" holds only the catalog's friend challenges (requiresFriend: true,
+# done together with a friend). People can't pick it for their own tasks, habits,
+# shares, challenges or team challenges.
+FRIENDS_CATEGORY = "friends"
+USER_CATEGORIES: List[Tuple[str, str]] = [c for c in CHALLENGE_CATEGORIES if c[0] != FRIENDS_CATEGORY]
+USER_CATEGORY_KEYS = frozenset(key for key, _ in USER_CATEGORIES)
+
+# Apps that understand friend challenges send "X-Client-Features: friend-challenges"
+# (comma-separated list). Older apps never get requiresFriend challenges or the
+# friends category: they can't do them and would show an empty chip.
+FRIEND_CHALLENGES_FEATURE = "friend-challenges"
+
+
+def client_supports_friend_challenges(header_value: Optional[str]) -> bool:
+    if not isinstance(header_value, str):
+        return False
+    return FRIEND_CHALLENGES_FEATURE in {part.strip().lower() for part in header_value.split(",")}
+
+
+def requires_friend(doc: Optional[Dict]) -> bool:
+    return bool(doc and doc.get("requiresFriend"))
 
 # ======================== LIMITS ========================
 
@@ -44,12 +67,18 @@ SEED_KEY_MAX = 64
 BULK_MAX = 100           # POST /teams/{id}/challenges/bulk
 
 
-def categories_payload() -> List[Dict]:
-    return [{"key": key, "name": name} for key, name in CHALLENGE_CATEGORIES]
+def categories_payload(*, friend_features: bool = True) -> List[Dict]:
+    pairs = CHALLENGE_CATEGORIES if friend_features else USER_CATEGORIES
+    return [{"key": key, "name": name} for key, name in pairs]
 
 
 def is_valid_category(value) -> bool:
     return isinstance(value, str) and value in CATEGORY_KEYS
+
+
+def is_user_category(value) -> bool:
+    """A category people can choose for their own things (every one but "friends")."""
+    return isinstance(value, str) and value in USER_CATEGORY_KEYS
 
 
 def is_valid_points(value) -> bool:
@@ -58,12 +87,16 @@ def is_valid_points(value) -> bool:
 
 # ======================== SEED / BULK FILE VALIDATION ========================
 
-def validate_challenge_entries(entries, *, require_keys: bool = True) -> List[str]:
+def validate_challenge_entries(entries, *, require_keys: bool = True, allow_friend: bool = False) -> List[str]:
     """
     Validate a list of {key, category, points, title, description} entries
     (seed files and team bulk uploads). Returns human-readable errors; empty = valid.
     Profanity is checked separately by callers that accept user input.
+    allow_friend (the general catalog only): entries may carry requiresFriend: true,
+    which goes together with the "friends" category. Team lists can use neither.
     """
+    fields = {"key", "category", "points", "title", "description"} | ({"requiresFriend"} if allow_friend else set())
+    categories = CATEGORY_KEYS if allow_friend else USER_CATEGORY_KEYS
     errors: List[str] = []
     if not isinstance(entries, list) or not entries:
         return ["'challenges' must be a non-empty list"]
@@ -86,9 +119,15 @@ def validate_challenge_entries(entries, *, require_keys: bool = True) -> List[st
                     errors.append(f"{where}: duplicate key (also at challenges[{seen[key]}])")
                 else:
                     seen[key] = index
-        if not is_valid_category(entry.get("category")):
-            errors.append(f"{where}: unknown category {entry.get('category')!r}; "
-                          f"allowed: {sorted(CATEGORY_KEYS)}")
+        category = entry.get("category")
+        if not (isinstance(category, str) and category in categories):
+            errors.append(f"{where}: unknown category {category!r}; allowed: {sorted(categories)}")
+        if allow_friend:
+            friend = entry.get("requiresFriend", False)
+            if not isinstance(friend, bool):
+                errors.append(f"{where}: 'requiresFriend' must be true or false")
+            elif friend != (category == FRIENDS_CATEGORY):
+                errors.append(f"{where}: requiresFriend: true and category '{FRIENDS_CATEGORY}' go together")
         if not is_valid_points(entry.get("points")):
             errors.append(f"{where}: 'points' must be an integer {MIN_POINTS}-{MAX_POINTS}, "
                           f"got {entry.get('points')!r}")
@@ -98,14 +137,18 @@ def validate_challenge_entries(entries, *, require_keys: bool = True) -> List[st
                 errors.append(f"{where}: '{field}' must be non-empty text")
             elif len(value) > limit:
                 errors.append(f"{where}: '{field}' is longer than {limit} characters")
-        unknown = set(entry) - {"key", "category", "points", "title", "description"}
+        unknown = set(entry) - fields
         if unknown:
             errors.append(f"{where}: unknown fields {sorted(unknown)}")
     return errors
 
 
-def validate_seed_document(doc, *, check_category_list: bool = True) -> List[str]:
-    """Validate a whole seed file: {"version", "categories": [...], "challenges": [...]}."""
+def validate_seed_document(doc, *, check_category_list: bool = True, allow_friend: bool = False) -> List[str]:
+    """
+    Validate a whole seed file: {"version", "categories": [...], "challenges": [...]}.
+    The general catalog (allow_friend) lists every category; a team file may list
+    every category or every one but "friends" (the format before 2.1).
+    """
     if not isinstance(doc, dict):
         return ["the file must contain a JSON object"]
     errors: List[str] = []
@@ -117,12 +160,13 @@ def validate_seed_document(doc, *, check_category_list: bool = True) -> List[str
             errors.append("'categories' must be a list of {key, name}")
         else:
             file_pairs = [(c.get("key"), c.get("name")) for c in listed]
-            if file_pairs != CHALLENGE_CATEGORIES:
+            accepted = [CHALLENGE_CATEGORIES] if allow_friend else [CHALLENGE_CATEGORIES, USER_CATEGORIES]
+            if file_pairs not in accepted:
                 errors.append("'categories' does not match the server's category list "
                               f"{CHALLENGE_CATEGORIES} (update challenge_system.CHALLENGE_CATEGORIES "
                               "and the file together)")
     if "challenges" in doc:
-        errors.extend(validate_challenge_entries(doc.get("challenges")))
+        errors.extend(validate_challenge_entries(doc.get("challenges"), allow_friend=allow_friend))
     return errors
 
 
@@ -139,6 +183,7 @@ def clean_text(value: Optional[str]) -> str:
 #   templateId (user/team: the catalog or community challenge it started from;
 #   a team has at most one challenge per templateId), repeatable (False),
 #   hidden (False), sortOrder (global: file order; team: admin order),
+#   requiresFriend (global only, seeded; true = done with a friend, category "friends"),
 #   createdAt, updatedAt
 #
 # user_challenges (a challenge in a user's list = "instance")
@@ -201,7 +246,7 @@ def profanity_errors(entries) -> List[str]:
     return errors
 
 
-def load_seed_file(path: str) -> Tuple[Optional[dict], List[str]]:
+def load_seed_file(path: str, *, allow_friend: bool = False) -> Tuple[Optional[dict], List[str]]:
     import json
     try:
         with open(path, encoding="utf-8") as handle:
@@ -210,7 +255,7 @@ def load_seed_file(path: str) -> Tuple[Optional[dict], List[str]]:
         return None, [f"file not found: {path}"]
     except json.JSONDecodeError as e:
         return None, [f"invalid JSON in {path}: line {e.lineno}, column {e.colno}: {e.msg}"]
-    errors = validate_seed_document(doc)
+    errors = validate_seed_document(doc, allow_friend=allow_friend)
     if not errors:
         errors = profanity_errors(doc.get("challenges"))
     return doc, errors
@@ -251,6 +296,7 @@ def upsert_seed(db, entries: List[Dict], *, scope: str, team_id: Optional[str] =
         key = entry["key"]
         values = {field: (entry[field].strip() if isinstance(entry[field], str) else entry[field])
                   for field in _SEEDED_FIELDS}
+        friend = scope == "global" and entry.get("requiresFriend") is True
         current = existing.get(key)
         if current is None:
             report["created"].append(key)
@@ -258,6 +304,8 @@ def upsert_seed(db, entries: List[Dict], *, scope: str, team_id: Optional[str] =
                 doc = {"id": str(uuid.uuid4()), "seedKey": key, **values, **base,
                        "creatorId": None, "repeatable": False, "hidden": False,
                        "createdAt": now, "updatedAt": now}
+                if friend:
+                    doc["requiresFriend"] = True
                 if scope == "team":
                     doc.update({"sortOrder": next_team_order, "createdBy": SEED_ACTOR, "updatedBy": SEED_ACTOR})
                     next_team_order += 1
@@ -267,6 +315,8 @@ def upsert_seed(db, entries: List[Dict], *, scope: str, team_id: Optional[str] =
             continue
 
         changes = {field: values[field] for field in _SEEDED_FIELDS if current.get(field) != values[field]}
+        if bool(current.get("requiresFriend")) != friend:     # absent = False (G and team challenges)
+            changes["requiresFriend"] = friend
         if scope == "global" and current.get("sortOrder") != position:
             changes["sortOrder"] = position          # global order follows the file
         if changes:
@@ -299,10 +349,19 @@ def format_seed_report(report: Dict, applied: bool) -> str:
 class ChallengeError(Exception):
     """Carries the HTTP status the endpoint should return (like habit_system.HabitError)."""
 
-    def __init__(self, status_code: int, detail: str):
+    def __init__(self, status_code: int, detail: str, code: Optional[str] = None):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.code = code             # optional, for clients: {"detail": ..., "code": ...}
+
+
+REQUIRES_FRIEND_CODE = "requires_friend"
+
+
+def requires_friend_error(action: str) -> ChallengeError:
+    return ChallengeError(409, f"This challenge is done together with a friend, so it can't be {action}. "
+                               "Invite a friend to it instead.", code=REQUIRES_FRIEND_CODE)
 
 
 # ======================== POINTS RULES ========================
@@ -467,6 +526,7 @@ def public_challenge(doc: Dict, *, is_added: bool = False, admin: bool = False,
         "category": doc.get("category", DEFAULT_CATEGORY),
         "scope": doc.get("scope"),
         "repeatable": bool(doc.get("repeatable", False)),
+        "requiresFriend": requires_friend(doc),
         "isAdded": is_added,
         "createdAt": doc.get("createdAt"),
     }
@@ -504,9 +564,11 @@ LIST_SCOPES = ("all", "global", "team", "user")
 USER_SCOPE_LIST_LIMIT = 200
 
 
-def list_challenges(db, user_id: str, *, category: Optional[str] = None, scope: str = "all") -> List[Dict]:
+def list_challenges(db, user_id: str, *, category: Optional[str] = None, scope: str = "all",
+                    friend_features: bool = True) -> List[Dict]:
     """
-    Challenges the user can see, never hidden ones.
+    Challenges the user can see, never hidden ones. Without friend_features (an
+    app older than 2.1) requiresFriend challenges are left out.
       global : the catalog (file order)
       team   : the user's team list (admin order)
       user   : the user's own challenges + other users' visible ones (newest first)
@@ -520,6 +582,8 @@ def list_challenges(db, user_id: str, *, category: Optional[str] = None, scope: 
     base = {"hidden": {"$ne": True}}
     if category:
         base["category"] = category
+    if not friend_features:
+        base["requiresFriend"] = {"$ne": True}
 
     docs: List[Dict] = []
     if scope in ("all", "global"):
@@ -550,6 +614,7 @@ def _new_instance(challenge: Dict, user_id: str, now) -> Dict:
         "title": challenge.get("title", ""),
         "description": challenge.get("description", ""),
         "category": challenge.get("category", DEFAULT_CATEGORY),
+        "requiresFriend": requires_friend(challenge),
         "sourcePoints": int(challenge.get("points") or 0),
         "points": earnable_points(challenge, user_id),
         "status": "active",
@@ -582,6 +647,8 @@ def add_to_list(db, user_id: str, challenge_id: str, *, viewer: Optional["_Viewe
     viewer = viewer or _Viewer(db, user_id)
     if not viewer.can_see(challenge):
         raise ChallengeError(404, "Challenge not found")
+    if requires_friend(challenge):
+        raise requires_friend_error("added on your own")
 
     existing = db.user_challenges.find_one({"userId": user_id, "challengeId": challenge_id, "cycle": 0})
     if existing:
@@ -617,8 +684,8 @@ def validate_challenge_fields(title, description, category, points, *, partial: 
             raise ChallengeError(422, str(e))
         cleaned[field] = text
     if category is not None or not partial:
-        if not is_valid_category(category):
-            raise ChallengeError(422, f"Invalid category '{category}'. Allowed: {sorted(CATEGORY_KEYS)}")
+        if not is_user_category(category):
+            raise ChallengeError(422, f"Invalid category '{category}'. Allowed: {sorted(USER_CATEGORY_KEYS)}")
         cleaned["category"] = category
     if points is not None or not partial:
         if not is_valid_points(points):
@@ -641,8 +708,11 @@ def create_user_challenge(db, user_id: str, *, title, description, category, poi
     values = validate_challenge_fields(title, description, category, points)
     viewer = _Viewer(db, user_id)
     if template_id is not None:
-        if not viewer.can_see(db.challenges.find_one({"id": template_id})):
+        template = db.challenges.find_one({"id": template_id})
+        if not viewer.can_see(template):
             raise ChallengeError(404, "Template challenge not found")
+        if requires_friend(template):
+            raise requires_friend_error("copied into your own challenge")
     now = datetime.utcnow()
     challenge = {
         "id": str(uuid.uuid4()), **values, "scope": "user", "teamId": None, "creatorId": user_id,
@@ -906,6 +976,9 @@ def complete_instance(db, user_id: str, instance_id: str, *, photo_ref: Optional
     instance = _owned_instance(db, user_id, instance_id)       # 404 also for hidden sources
     if instance["status"] == "completed":
         raise ChallengeError(409, "This challenge is already completed")
+    if instance.get("requiresFriend") or requires_friend(db.challenges.find_one({"id": instance.get("challengeId")},
+                                                                               {"requiresFriend": 1})):
+        raise requires_friend_error("completed on your own")
 
     if photo_ref is not None:
         if not isinstance(photo_ref, str) or not photo_ref.strip() or len(photo_ref) > PHOTO_REF_MAX:
@@ -1095,8 +1168,11 @@ def create_team_challenge(db, team_id: str, actor_id: str, *, title, description
     _require_manager(db, team_id, actor_id)
     values = validate_challenge_fields(title, description, category, points)
     if template_id is not None:
-        if _team_source(db, _Viewer(db, actor_id), template_id) is None:
+        source = _team_source(db, _Viewer(db, actor_id), template_id)
+        if source is None:
             raise ChallengeError(404, "Source challenge not found")
+        if requires_friend(source):
+            raise requires_friend_error("put on a team")
         if team_template_ids(db, team_id, [template_id]):
             raise ChallengeError(409, "This challenge is already on your team")
     doc = _team_challenge_doc(team_id, actor_id, values, _next_team_order(db, team_id), datetime.utcnow(),
@@ -1127,6 +1203,8 @@ def copy_to_team(db, team_id: str, actor_id: str, source_ids, *, dry_run: bool =
         source = _team_source(db, viewer, source_id)
         if source is None:
             errors.append(f"{where}: challenge not found")
+        elif requires_friend(source):
+            errors.append(f"{where}: done together with a friend, so it can't be put on a team")
         elif source_id in seen:
             errors.append(f"{where}: listed twice")
         elif source_id in taken:
@@ -1142,7 +1220,7 @@ def copy_to_team(db, team_id: str, actor_id: str, source_ids, *, dry_run: bool =
     docs = []
     for offset, source in enumerate(sources):
         values = {"title": source.get("title", ""), "description": source.get("description", ""),
-                  "category": source.get("category") if is_valid_category(source.get("category")) else DEFAULT_CATEGORY,
+                  "category": source.get("category") if is_user_category(source.get("category")) else DEFAULT_CATEGORY,
                   "points": source.get("points") if is_valid_points(source.get("points")) else MIN_POINTS}
         docs.append(_team_challenge_doc(team_id, actor_id, values, order + offset, now, template_id=source["id"]))
     try:
@@ -1325,7 +1403,7 @@ def suggest_challenges(db, user_id: str, *, category: Optional[str] = None, limi
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= SUGGESTION_MAX:
         raise ChallengeError(422, f"'limit' must be 1-{SUGGESTION_MAX}")
     team_id = user_team_id(db, user_id)
-    query = {"hidden": {"$ne": True}, "$or": [{"scope": "global"}]}
+    query = {"hidden": {"$ne": True}, "requiresFriend": {"$ne": True}, "$or": [{"scope": "global"}]}
     if team_id:
         query["$or"].append({"scope": "team", "teamId": team_id})
     if category:

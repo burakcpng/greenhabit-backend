@@ -14,7 +14,8 @@ import challenge_system
 import server
 
 SEED_FILE = os.path.join(os.path.dirname(__file__), "..", "seed", "challenges_general.json")
-NEW = [key for key, _ in challenge_system.CHALLENGE_CATEGORIES]
+ALL = [key for key, _ in challenge_system.CHALLENGE_CATEGORIES]
+NEW = [key for key, _ in challenge_system.USER_CATEGORIES]        # what people can pick (no "friends")
 OLD = ["Energy", "Water", "Waste", "Transport", "Food", "Digital", "Social", "Other"]
 
 
@@ -35,9 +36,10 @@ def client(monkeypatch, db, user_id):
 
 
 class TestCategoryList:
-    def test_eight_fixed_categories(self):
-        assert NEW == ["physical", "night_nature_camping", "travel_culture", "social_home",
-                       "food_cooking", "fun_games_performance", "calm_mental", "other"]
+    def test_nine_fixed_categories(self):
+        assert ALL == ["physical", "night_nature_camping", "travel_culture", "social_home",
+                       "food_cooking", "fun_games_performance", "calm_mental", "friends", "other"]
+        assert NEW == [key for key in ALL if key != "friends"]
         assert challenge_system.DEFAULT_CATEGORY == "other"
 
     def test_names_match_the_seed_file(self):
@@ -57,8 +59,8 @@ class TestTasksHabitsShares:
         assert task.status_code == 201, task.text
         assert habit.status_code == 201, habit.text
 
-    @pytest.mark.parametrize("category", OLD)
-    def test_tasks_and_habits_reject_old_categories(self, client, category):
+    @pytest.mark.parametrize("category", OLD + ["friends"])
+    def test_tasks_and_habits_reject_old_categories_and_friends(self, client, category):
         task = client.post("/api/tasks", json={"title": "t", "details": "", "category": category})
         habit = client.post("/api/habits?tz=UTC", json={"title": "h", "category": category,
                                                          "recurrence": {"type": "daily"}})
