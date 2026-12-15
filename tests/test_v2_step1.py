@@ -1,0 +1,277 @@
+"""
+v2 step 1: CO₂ and Learn removed (step 2: tasks/habits/shares carry no points), share and webhook hardening,
+fixed achievements, reset script.
+
+Runs on mongomock (pip install -r requirements-dev.txt), like test_habit_system.py.
+Push notifications and Telegram calls are stubbed: nothing leaves the process.
+"""
+
+import importlib.util
+import os
+import sys
+import uuid
+from datetime import datetime
+
+os.environ.setdefault("JWT_SECRET", "test-secret-for-v2-step1-tests-0123456789abcdef")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import mongomock
+import pytest
+from fastapi.testclient import TestClient
+
+import habit_system
+import notification_system
+import server
+import telegram_notifications
+from auth_system import get_current_user
+
+WEBHOOK = "/api/telegram/webhook"
+SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
+CO2_KEYS = {"co2Kg", "co2Saved", "estimatedImpact"}
+
+
+# ======================== FIXTURES ========================
+
+@pytest.fixture
+def db():
+    database = mongomock.MongoClient().greenhabit_v2_test
+    habit_system.ensure_habit_indexes(database)
+    return database
+
+
+@pytest.fixture
+def user_id():
+    # Unique per test: the rate limiter keeps in-memory state per user.
+    return f"user-{uuid.uuid4()}"
+
+
+@pytest.fixture
+def client(db, user_id, monkeypatch):
+    monkeypatch.setattr(server, "get_db", lambda: db)
+    monkeypatch.setattr(server, "check_toggle_cooldown", lambda *a, **k: True)
+
+    async def no_push(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(notification_system, "send_push_notification", no_push)
+    server.app.dependency_overrides[get_current_user] = lambda: user_id
+    yield TestClient(server.app)
+    server.app.dependency_overrides.clear()
+
+
+def as_user(uid: str):
+    server.app.dependency_overrides[get_current_user] = lambda: uid
+
+
+def add_profile(db, uid: str, name: str = "Someone"):
+    db.user_profiles.insert_one({"userId": uid, "displayName": name, "totalPoints": 0,
+                                 "unlockedAchievements": [], "createdAt": datetime.utcnow()})
+
+
+def create_task(client, **fields) -> dict:
+    body = {"title": "Walk to the shop", "details": "", "category": "travel_culture",
+            "date": "2030-01-01"}
+    body.update(fields)
+    response = client.post("/api/tasks", json=body)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def stored_task(db, task_id: str) -> dict:
+    return db.tasks.find_one({"id": task_id})
+
+
+def assert_no_co2_keys(value):
+    """Walk a JSON response and fail on any CO₂-era key."""
+    if isinstance(value, dict):
+        leaked = CO2_KEYS & set(value)
+        assert not leaked, f"CO₂ keys still in response: {leaked}"
+        for item in value.values():
+            assert_no_co2_keys(item)
+    elif isinstance(value, list):
+        for item in value:
+            assert_no_co2_keys(item)
+
+
+# ======================== TASKS AND HABITS CARRY NO POINTS (v2 step 2) ========================
+
+class TestNoTaskOrHabitPoints:
+    @pytest.mark.parametrize("sent", [7, 0, 1_000_000, "lots", None])
+    def test_tasks_store_no_points_and_no_co2(self, db, client, sent):
+        fields = {} if sent is None else {"points": sent}
+        task_id = create_task(client, co2Kg=9.9, estimatedImpact="Saves ~9.9kg CO₂", **fields)["taskId"]
+        doc = stored_task(db, task_id)
+        assert "points" not in doc and not (CO2_KEYS & set(doc))
+
+    def test_habits_and_their_instances_store_no_points(self, db, client):
+        body = {"title": "Stretch", "category": "social_home", "recurrence": {"type": "daily"}, "points": 50}
+        habit = client.post("/api/habits?tz=UTC", json=body).json()["habit"]
+        assert "points" not in habit and not (CO2_KEYS & set(habit))
+        today = habit_system.today_for("UTC").isoformat()
+        tasks = client.get("/api/tasks", params={"date": today, "tz": "UTC"}).json()
+        assert tasks and all("points" not in t for t in tasks)
+        assert_no_co2_keys(tasks)
+
+
+# ======================== CO₂ AND LEARN ARE GONE ========================
+
+class TestRemovedSurface:
+    @pytest.mark.parametrize("method, path", [
+        ("get", "/api/learning"),
+        ("get", "/api/calc/transport/modes"),
+        ("get", "/api/calc/spend/sectors"),
+        ("post", "/api/calc/transport"),
+        ("post", "/api/calc/spend"),
+        ("get", "/api/stats/weekly"),
+        ("get", "/api/stats/monthly"),
+    ])
+    def test_endpoints_are_404(self, client, method, path):
+        assert getattr(client, method)(path).status_code == 404
+
+    def test_export_and_profile_have_no_co2(self, db, client, user_id):
+        add_profile(db, user_id)
+        task_id = create_task(client, date=datetime.utcnow().date().isoformat())["taskId"]
+        db.tasks.update_one({"id": task_id}, {"$set": {"isCompleted": True, "completedAt": datetime.utcnow()}})
+
+        now = datetime.utcnow()
+        export = client.get("/api/tasks/export", params={"year": now.year, "month": now.month}).json()
+        profile = client.get("/api/social/profile").json()
+        for response in (export, profile):
+            assert_no_co2_keys(response)
+        assert export["count"] == 1 and "evidenceImageData" not in export["tasks"][0]
+
+    def test_team_stats_have_no_co2(self, db, client, user_id):
+        import team_system
+        add_profile(db, user_id)
+        team_id = team_system.create_team(db, user_id, "Volunteers")["teamId"]
+        stats = client.get(f"/api/teams/{team_id}/stats").json()
+        assert_no_co2_keys(stats)
+
+
+# ======================== sharedBy IS NOT TRUSTED ========================
+
+def test_create_task_ignores_client_shared_by(db, client):
+    task_id = create_task(client, sharedBy="victim-user")["taskId"]
+    assert stored_task(db, task_id)["sharedBy"] is None
+
+
+# ======================== TELEGRAM WEBHOOK ========================
+
+class TestTelegramWebhook:
+    SECRET = "s3cret-token_ABC"
+    ADMIN = "424242"
+
+    @pytest.fixture
+    def webhook(self, db, monkeypatch):
+        monkeypatch.setattr(server, "get_db", lambda: db)
+        monkeypatch.setattr(server, "TELEGRAM_CHAT_ID", self.ADMIN)
+
+        async def noop(*args, **kwargs):
+            return {"ok": True}
+
+        monkeypatch.setattr(telegram_notifications, "answer_callback_query", noop)
+        monkeypatch.setattr(telegram_notifications, "edit_message_text", noop)
+        return TestClient(server.app)
+
+    def ban_update(self, from_id: str, target: str = "bad-user") -> dict:
+        return {"callback_query": {"id": "cb1", "from": {"id": int(from_id)}, "data": f"ban_{target}",
+                                   "message": {"message_id": 1, "chat": {"id": int(self.ADMIN)}}}}
+
+    def test_rejected_when_secret_env_unset(self, db, webhook, monkeypatch):
+        monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
+        db.users.insert_one({"userId": "bad-user"})
+        response = webhook.post(WEBHOOK, json=self.ban_update(self.ADMIN),
+                                headers={SECRET_HEADER: self.SECRET})
+        assert response.status_code == 403
+        assert not db.users.find_one({"userId": "bad-user"}).get("isBanned")
+
+    def test_rejected_when_secret_env_empty(self, webhook, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "")
+        assert webhook.post(WEBHOOK, json={}, headers={SECRET_HEADER: ""}).status_code == 403
+
+    def test_rejected_without_header(self, db, webhook, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", self.SECRET)
+        db.users.insert_one({"userId": "bad-user"})
+        assert webhook.post(WEBHOOK, json=self.ban_update(self.ADMIN)).status_code == 403
+        assert not db.users.find_one({"userId": "bad-user"}).get("isBanned")
+
+    @pytest.mark.parametrize("wrong", ["wrong", SECRET[:-1], SECRET + "x", SECRET.upper()])
+    def test_rejected_with_wrong_secret(self, webhook, monkeypatch, wrong):
+        monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", self.SECRET)
+        response = webhook.post(WEBHOOK, json=self.ban_update(self.ADMIN), headers={SECRET_HEADER: wrong})
+        assert response.status_code == 403
+
+    def test_correct_secret_but_wrong_sender_is_still_rejected(self, webhook, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", self.SECRET)
+        response = webhook.post(WEBHOOK, json=self.ban_update("999"), headers={SECRET_HEADER: self.SECRET})
+        assert response.status_code == 403
+
+    def test_correct_secret_and_sender_bans(self, db, webhook, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", self.SECRET)
+        db.users.insert_one({"userId": "bad-user"})
+        response = webhook.post(WEBHOOK, json=self.ban_update(self.ADMIN), headers={SECRET_HEADER: self.SECRET})
+        assert response.status_code == 200 and response.json()["action"] == "user_banned"
+        assert db.users.find_one({"userId": "bad-user"})["isBanned"] is True
+
+
+# (The fixed v1 achievements are gone: badges, tests/test_badges.py.)
+
+
+# ======================== RESET SCRIPT ========================
+
+def _load_reset_script():
+    path = os.path.join(os.path.dirname(__file__), "..", "scripts", "reset_for_v2.py")
+    spec = importlib.util.spec_from_file_location("reset_for_v2", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestResetScript:
+    @pytest.fixture
+    def seeded(self, db):
+        for name in ["ef_transport", "ef_spend", "learning", "invitations", "achievements", "streak_data",
+                     "shared_tasks", "tasks", "habits", "habit_completions", "task_likes", "task_adds",
+                     "task_shares", "team_task_shares", "users", "follows", "teams"]:
+            db[name].insert_one({"marker": name})
+        db.user_profiles.insert_one({"userId": "u1", "displayName": "Kept", "totalPoints": 900, "level": 9,
+                                     "tasksCompleted": 40, "unlockedAchievements": ["first_task"],
+                                     "currentStreak": 5, "longestStreak": 8,
+                                     "lastCompletedLocalDate": "2026-01-01", "streakVersion": 7})
+        return db
+
+    def test_main_without_mongo_url_does_nothing(self, monkeypatch):
+        monkeypatch.delenv("MONGO_URL", raising=False)
+        assert _load_reset_script().main(["--confirm"]) == 2
+
+    def test_plan_is_read_only(self, seeded):
+        script = _load_reset_script()
+        before = {n: seeded[n].count_documents({}) for n in seeded.list_collection_names()}
+        actions = script.plan_actions(seeded, wipe_user_data=True)
+        after = {n: seeded[n].count_documents({}) for n in seeded.list_collection_names()}
+        assert before == after
+        assert {a["collection"] for a in actions if a["kind"] == "drop"} == set(script.DROP_COLLECTIONS)
+        assert "shared_tasks" not in {a["collection"] for a in actions}
+
+    def test_apply_without_wipe_only_drops_unused_collections(self, seeded):
+        script = _load_reset_script()
+        script.apply_actions(seeded, script.plan_actions(seeded, wipe_user_data=False))
+        names = set(seeded.list_collection_names())
+        assert not (set(script.DROP_COLLECTIONS) & names)
+        assert {"shared_tasks", "tasks", "habits", "users", "follows", "teams"} <= names
+        assert seeded.tasks.count_documents({}) == 1
+        assert seeded.user_profiles.find_one({"userId": "u1"})["totalPoints"] == 900
+
+    def test_apply_with_wipe_resets_user_data_but_keeps_accounts(self, seeded):
+        script = _load_reset_script()
+        script.apply_actions(seeded, script.plan_actions(seeded, wipe_user_data=True))
+        for name in script.WIPE_COLLECTIONS:
+            assert seeded[name].count_documents({}) == 0
+        profile = seeded.user_profiles.find_one({"userId": "u1"})
+        assert profile["displayName"] == "Kept"
+        assert not {"totalPoints", "level", "tasksCompleted"} & set(profile)     # pre-v2 point fields removed
+        assert profile["unlockedAchievements"] == [] and profile["currentStreak"] == 0
+        assert profile["lastCompletedLocalDate"] is None
+        assert profile["streakVersion"] == 7        # streak write guard untouched
+        for kept in ("shared_tasks", "users", "follows", "teams"):
+            assert seeded[kept].count_documents({}) == 1

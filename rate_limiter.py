@@ -24,8 +24,20 @@ RATE_LIMITS = {
     "follow": {"requests": 30, "window_seconds": 3600},           # 30 follows/hour
     "unfollow": {"requests": 30, "window_seconds": 3600},         # 30 unfollows/hour
     "invitation_send": {"requests": 10, "window_seconds": 86400}, # 10 invites/day
-    "task_share": {"requests": 20, "window_seconds": 3600},       # 20 shares/hour
-    "like": {"requests": 60, "window_seconds": 3600},              # 60 likes/hour
+    "task_share": {"requests": 20, "window_seconds": 3600},       # 20 shares/hour (all share kinds)
+    # v2 challenges
+    "challenge_create": {"requests": 20, "window_seconds": 3600},   # own challenges/hour
+    "challenge_add": {"requests": 60, "window_seconds": 3600},      # adds to my list/hour
+    "challenge_complete": {"requests": 30, "window_seconds": 60},   # completions/min
+    "challenge_suggest": {"requests": 60, "window_seconds": 3600},  # suggestion requests/hour
+    "team_challenge_manage": {"requests": 60, "window_seconds": 3600},  # team admin writes/hour
+    "team_join": {"requests": 10, "window_seconds": 3600},         # join-code attempts/hour (guessing)
+    "team_suggestion": {"requests": 20, "window_seconds": 3600},   # suggest-to-team requests/hour (M7c; 2/day is enforced separately)
+    "team_join_code_manage": {"requests": 30, "window_seconds": 3600},  # regenerate/disable/hour
+    "like": {"requests": 60, "window_seconds": 3600},
+    "team_react": {"requests": 120, "window_seconds": 3600},       # feed reactions/hour
+    "team_mute": {"requests": 30, "window_seconds": 3600},
+    "challenge_share": {"requests": 30, "window_seconds": 3600},   # share requests/hour (each up to 20 people)              # 60 likes/hour
     "report": {"requests": 5, "window_seconds": 3600},             # 5 reports/hour
 }
 

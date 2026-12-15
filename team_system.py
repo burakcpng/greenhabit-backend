@@ -10,6 +10,7 @@ import uuid
 from fastapi import HTTPException
 
 
+
 # ======================== RBAC ROLE HIERARCHY ========================
 
 ROLE_HIERARCHY = {
@@ -23,10 +24,16 @@ VALID_ROLES = set(ROLE_HIERARCHY.keys())
 
 DEFAULT_TEAM_SETTINGS = {
     "whoCanInvite": "moderator",       # minimum role to invite members
-    "whoCanShareTasks": "moderator",   # minimum role to share tasks
+    "whoCanShareTasks": "moderator",   # minimum role to share challenges with the team
     "whoCanRemoveMembers": "admin",    # minimum role to kick members
     "whoCanChangeSettings": "admin",   # minimum role to modify these settings
+    "whoCanManageChallenges": "admin", # minimum role to create/edit/hide/reorder team challenges
+    "whoCanManageJoinCode": "admin",   # minimum role to see/regenerate/disable the join code
+    "allowSuggestions": True,          # members may suggest their own challenges to the team
+    "suggestionDailyLimit": 2,         # suggestions per member per UTC day (1-5)
 }
+SUGGESTION_LIMIT_RANGE = (1, 5)
+ROLE_SETTING_KEYS = {k for k, v in DEFAULT_TEAM_SETTINGS.items() if isinstance(v, str)}
 
 # Maps setting keys to human-readable action names
 PERMISSION_ACTIONS = {
@@ -35,6 +42,8 @@ PERMISSION_ACTIONS = {
     "edit_tasks": "whoCanEditTasks",
     "remove_members": "whoCanRemoveMembers",
     "change_settings": "whoCanChangeSettings",
+    "manage_challenges": "whoCanManageChallenges",
+    "manage_join_code": "whoCanManageJoinCode",
 }
 
 
@@ -139,7 +148,7 @@ def create_team(db, creator_id: str, team_name: str, description: str = "", icon
     
     # Get creator profile
     creator_profile = db.user_profiles.find_one({"userId": creator_id})
-    creator_name = creator_profile.get("displayName", "GreenHabit User") if creator_profile else "GreenHabit User"
+    creator_name = creator_profile.get("displayName", "Anonymous") if creator_profile else "Anonymous"
     
     # Create team
     team_id = str(uuid.uuid4())
@@ -174,7 +183,9 @@ def create_team(db, creator_id: str, team_name: str, description: str = "", icon
         "joinedAt": datetime.utcnow()
     }
     db.team_members.insert_one(member_doc)
-    
+    import badge_system
+    badge_system.safe_check(db, creator_id)                    # "Team Player"
+
     # Send invitations to selected friends
     invitations_sent = 0
     if invited_user_ids:
@@ -213,14 +224,20 @@ def get_my_team(db, user_id: str) -> Optional[Dict]:
     # ✅ FIX: Fetch creator's current displayName (not cached value)
     creator_profile = db.user_profiles.find_one({"userId": team["creatorId"]})
     if creator_profile:
-        team["creatorName"] = creator_profile.get("displayName", "GreenHabit User")
+        team["creatorName"] = creator_profile.get("displayName", "Anonymous")
     
     team = sanitize_team_doc(team)
     team["myRole"] = membership["role"]
     
     # Include team settings for client-side permission gating
     team["settings"] = PermissionManager.get_team_settings(db, team["id"])
-    
+
+    # The challenge of the week (Home and the top of the team list) and my mute
+    from challenge_system import challenge_of_the_week
+    team["challengeOfTheWeek"] = challenge_of_the_week(db, team["id"], user_id)
+    import notification_prefs
+    team["isMuted"] = notification_prefs.is_muted(db, user_id, team["id"])
+
     return team
 
 
@@ -246,7 +263,12 @@ def delete_team(db, team_id: str, user_id: str) -> Dict:
     
     # Remove all pending team tasks
     db.team_task_shares.delete_many({"teamId": team_id})
-    
+
+    # v2: the team's challenges and everyone's uncompleted instances of them
+    from challenge_system import delete_team_challenges
+    delete_team_challenges(db, team_id)
+    forget_team_extras(db, team_id)
+
     # Delete team
     db.teams.delete_one({"id": team_id})
     
@@ -267,8 +289,14 @@ def leave_team(db, team_id: str, user_id: str) -> Dict:
     if not membership:
         return {"success": False, "message": "You are not a member of this team"}
     
+    record_alumnus(db, membership, "left")
+
     # Remove member
     db.team_members.delete_one({"teamId": team_id, "userId": user_id})
+
+    # v2: their uncompleted instances of this team's challenges go; points stay
+    from challenge_system import remove_team_instances
+    remove_team_instances(db, team_id, user_id)
     
     # Update member count
     db.teams.update_one(
@@ -282,7 +310,88 @@ def leave_team(db, team_id: str, user_id: str) -> Dict:
     return {"success": True, "message": "You have left the team"}
 
 
+# ======================== ALUMNI (HALL OF FAME) ========================
+#
+# A member who leaves or is removed drops off the leaderboard and is kept in
+# team_alumni: points and challenges completed while on the team, and the
+# dates. Someone who rejoins is not listed while they are a member; leaving
+# again adds the new period to the same entry. A deleted account is removed
+# (handle_user_deletion_teams); a deleted team takes its alumni with it.
+#
+# team_alumni: teamId, userId, points, challengesCompleted, firstJoinedAt,
+#              lastJoinedAt, leftAt, reason ("left" | "removed"), periods
+
+def ensure_alumni_indexes(db) -> None:
+    db.team_alumni.create_index([("teamId", 1), ("userId", 1)], unique=True, name="alumni_team_user")
+    db.team_alumni.create_index([("userId", 1)], name="alumni_user")
+
+
+def record_alumnus(db, membership: Dict, reason: str, now: Optional[datetime] = None) -> None:
+    """Never raises: leaving a team must work even if this fails."""
+    try:
+        moment = now or datetime.utcnow()
+        activity = member_activity_since_joining(db, membership)
+        joined = membership.get("joinedAt") or moment
+        db.team_alumni.update_one(
+            {"teamId": membership["teamId"], "userId": membership["userId"]},
+            {"$inc": {"points": activity["pointsSinceJoining"],
+                      "challengesCompleted": activity["challengesCompletedSinceJoining"], "periods": 1},
+             "$min": {"firstJoinedAt": joined},
+             "$set": {"lastJoinedAt": joined, "leftAt": moment, "reason": reason}},
+            upsert=True)
+    except Exception as error:
+        print(f"⚠️ Alumni record failed: {type(error).__name__}")
+
+
+def list_alumni(db, team_id: str, viewer_id: str) -> List[Dict]:
+    """Members only. Current members, blocked (either way) and banned people are left out;
+    someone who hides their stats is shown without numbers. Most points first."""
+    import team_feed
+    audience = team_feed.Audience(db, viewer_id)
+    current = {m["userId"] for m in db.team_members.find({"teamId": team_id}, {"userId": 1})}
+    out = []
+    for doc in db.team_alumni.find({"teamId": team_id}):
+        uid = doc["userId"]
+        if uid in current or audience.hidden(uid):
+            continue
+        if not db.users.find_one({"userId": uid}, {"_id": 1}):
+            continue                     # account gone (cleanup missed): never show it
+        shows = audience.shows_stats(uid)
+        out.append({
+            "userId": uid, "displayName": audience.name(uid),
+            "points": int(doc.get("points") or 0) if shows else None,
+            "challengesCompleted": int(doc.get("challengesCompleted") or 0) if shows else None,
+            "joinedAt": doc.get("firstJoinedAt"), "leftAt": doc.get("leftAt"),
+        })
+    out.sort(key=lambda a: (-(a["points"] or 0), a["displayName"].lower()))
+    return out
+
+
+def forget_team_extras(db, team_id: str) -> None:
+    """A deleted team: alumni, feed, reactions, summaries and mutes go with it."""
+    import notification_prefs
+    import team_feed
+    db.team_alumni.delete_many({"teamId": team_id})
+    team_feed.delete_team(db, team_id)
+    notification_prefs.forget_team(db, team_id)
+
+
 # ======================== TEAM MEMBERS ========================
+
+def member_activity_since_joining(db, membership: Dict) -> Dict:
+    """
+    v2: a member's points (ledger entries) and completed challenges since they
+    joined this team. Used by the member list, team stats and the leaderboard.
+    """
+    from challenge_system import count_completed
+    from points_ledger import total_points
+    since = membership.get("joinedAt")
+    user_id = membership["userId"]
+    return {
+        "pointsSinceJoining": total_points(db, user_id, since=since),
+        "challengesCompletedSinceJoining": count_completed(db, user_id, since=since),
+    }
+
 
 def get_team_members(db, team_id: str) -> List[Dict]:
     """Get all members of a team (hides banned users)"""
@@ -300,19 +409,17 @@ def get_team_members(db, team_id: str) -> List[Dict]:
         
         user_profile = db.user_profiles.find_one({"userId": m["userId"]})
         
-        # Get user stats
-        from rewards_system import get_user_profile
-        user_stats = get_user_profile(db, m["userId"])
-        
+        from points_ledger import level_for, total_points
+        activity = member_activity_since_joining(db, m)
+
         member = {
             "userId": m["userId"],
-            "displayName": user_profile.get("displayName", "GreenHabit User") if user_profile else "GreenHabit User",
+            "displayName": user_profile.get("displayName", "Anonymous") if user_profile else "Anonymous",
             "role": m["role"],
             "canShareTasks": m.get("canShareTasks", False),
             "joinedAt": m["joinedAt"].isoformat() + "Z" if m.get("joinedAt") else None,
-            "totalPoints": user_stats.get("totalPoints", 0),
-            "tasksCompleted": user_stats.get("tasksCompleted", 0),
-            "level": user_stats.get("level", 1)  # ✅ ADDED: Level needed for UI
+            **activity,                                                   # since joining this team
+            "level": level_for(total_points(db, m["userId"]))             # lifetime level
         }
         members.append(member)
     
@@ -346,8 +453,14 @@ def remove_member(db, team_id: str, actor_id: str, target_user_id: str) -> Dict:
        PermissionManager.get_role_level(actor_role) <= PermissionManager.get_role_level(target_role):
         return {"success": False, "message": "Cannot remove a member with equal or higher role"}
     
+    record_alumnus(db, membership, "removed")
+
     # Remove member
     db.team_members.delete_one({"teamId": team_id, "userId": target_user_id})
+
+    # v2: same as leaving: uncompleted team-challenge instances go, points stay
+    from challenge_system import remove_team_instances
+    remove_team_instances(db, team_id, target_user_id)
     
     # Update member count
     db.teams.update_one(
@@ -430,7 +543,7 @@ def invite_to_team(db, team_id: str, inviter_id: str, invitee_id: str) -> Dict:
     
     # Get inviter name
     inviter_profile = db.user_profiles.find_one({"userId": inviter_id})
-    inviter_name = inviter_profile.get("displayName", "GreenHabit User") if inviter_profile else "GreenHabit User"
+    inviter_name = inviter_profile.get("displayName", "Anonymous") if inviter_profile else "Anonymous"
     
     # Validate invitee exists
     invitee_profile = db.user_profiles.find_one({"userId": invitee_id})
@@ -470,7 +583,7 @@ def get_pending_invitations(db, user_id: str) -> List[Dict]:
     for inv in invitations:
         # ✅ FIX: Fetch latest inviter profile
         inviter_profile = db.user_profiles.find_one({"userId": inv["inviterId"]})
-        inviter_name = inviter_profile.get("displayName", "GreenHabit User") if inviter_profile else "GreenHabit User"
+        inviter_name = inviter_profile.get("displayName", "Anonymous") if inviter_profile else "Anonymous"
         
         result.append({
             "id": inv["id"],
@@ -545,7 +658,9 @@ def accept_invitation(db, invitation_id: str, user_id: str) -> Dict:
         "joinedAt": datetime.utcnow()
     }
     db.team_members.insert_one(member_doc)
-    
+    import badge_system
+    badge_system.safe_check(db, user_id)                       # "Team Player"
+
     # Update member count
     db.teams.update_one(
         {"id": invitation["teamId"]},
@@ -588,239 +703,98 @@ def reject_invitation(db, invitation_id: str, user_id: str) -> Dict:
     return {"success": True, "message": "Invitation rejected"}
 
 
-# ======================== TEAM TASK SHARING ========================
-
-async def share_task_to_team(db, team_id: str, sender_id: str, task_data: Dict) -> Dict:
-    """Share a task to all team members (requires share_tasks permission)"""
-    team = db.teams.find_one({"id": team_id})
-    if not team:
-        return {"success": False, "message": "Team not found"}
-    
-    # RBAC: Check share_tasks permission via PermissionManager
-    if not PermissionManager.can_perform(db, team_id, sender_id, "share_tasks"):
-        return {"success": False, "message": "You don't have permission to share tasks"}
-    
-    # Get sender name
-    sender_profile = db.user_profiles.find_one({"userId": sender_id})
-    sender_name = sender_profile.get("displayName", "GreenHabit User") if sender_profile else "GreenHabit User"
-    
-    # Get all team members except sender
-    members = list(db.team_members.find({"teamId": team_id, "userId": {"$ne": sender_id}}))
-    
-    if not members:
-        return {"success": False, "message": "No other members in the team"}
-    
-    task_share_id = str(uuid.uuid4())
-    shares_created = 0
-    
-    for member in members:
-        share_doc = {
-            "id": str(uuid.uuid4()),
-            "groupShareId": task_share_id,  # Groups all shares from same action
-            "teamId": team_id,
-            "teamName": team["name"],
-            "senderId": sender_id,
-            "senderName": sender_name,
-            "recipientId": member["userId"],
-            "taskTitle": task_data.get("title", ""),
-            "taskDetails": task_data.get("details", ""),
-            "taskCategory": task_data.get("category", "Other"),
-            "taskPoints": task_data.get("points", 10),
-            "taskEstimatedImpact": task_data.get("estimatedImpact"),
-            "status": "pending",
-            "createdAt": datetime.utcnow(),
-            "updatedAt": datetime.utcnow()
-        }
-        db.team_task_shares.insert_one(share_doc)
-        shares_created += 1
-        
-        # TRIGGER PUSH NOTIFICATION (await instead of asyncio.run)
-        try:
-            from notification_system import send_push_notification
-            
-            await send_push_notification(
-                db, 
-                member["userId"], 
-                f"New Team Task from {sender_name}", 
-                f"Task: {task_data.get('title', 'Eco Task')} - Tap to view."
-            )
-        except Exception as e:
-            print(f"Failed to send push to member: {e}")
-    
-    return {
-        "success": True,
-        "message": f"Task shared with {shares_created} team members",
-        "shareId": task_share_id,
-        "recipientCount": shares_created
-    }
-
-
-def get_pending_team_tasks(db, user_id: str) -> List[Dict]:
-    """Get pending team task shares for a user"""
-    shares = list(db.team_task_shares.find({
-        "recipientId": user_id,
-        "status": "pending"
-    }).sort("createdAt", -1))
-    
-    result = []
-    for share in shares:
-        result.append({
-            "id": share["id"],
-            "teamId": share["teamId"],
-            "teamName": share["teamName"],
-            "senderId": share["senderId"],
-            "senderName": share["senderName"],
-            "taskTitle": share["taskTitle"],
-            "taskDetails": share["taskDetails"],
-            "taskCategory": share["taskCategory"],
-            "taskPoints": share["taskPoints"],
-            "taskEstimatedImpact": share.get("taskEstimatedImpact"),
-            "status": share["status"],
-            "createdAt": share["createdAt"].isoformat() + "Z" if share.get("createdAt") else None
-        })
-    
-    return result
-
-
-def accept_team_task(db, share_id: str, user_id: str) -> Dict:
-    """Accept a team task share"""
-    share = db.team_task_shares.find_one({"id": share_id})
-    if not share:
-        return {"success": False, "message": "Task share not found"}
-    
-    if share["recipientId"] != user_id:
-        return {"success": False, "message": "Not authorized"}
-    
-    if share["status"] != "pending":
-        return {"success": False, "message": f"Task share already {share['status']}"}
-    
-    # Create task for recipient
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    
-    task_doc = {
-        "id": str(uuid.uuid4()),
-        "userId": user_id,
-        "title": share["taskTitle"],
-        "details": share["taskDetails"],
-        "category": share["taskCategory"],
-        "date": today,
-        "points": share["taskPoints"],
-        "estimatedImpact": share.get("taskEstimatedImpact"),
-        "isCompleted": False,
-        "createdAt": datetime.utcnow(),
-        "updatedAt": datetime.utcnow(),
-        "sharedBy": share["senderId"],
-        "sharedByTeam": share["teamId"]
-    }
-    
-    db.tasks.insert_one(task_doc)
-    
-    # Update share status
-    db.team_task_shares.update_one(
-        {"id": share_id},
-        {"$set": {"status": "accepted", "updatedAt": datetime.utcnow()}}
-    )
-    
-    return {
-        "success": True,
-        "message": "Task accepted and added to your list",
-        "taskId": task_doc["id"]
-    }
-
-
-def reject_team_task(db, share_id: str, user_id: str) -> Dict:
-    """Reject a team task share"""
-    share = db.team_task_shares.find_one({"id": share_id})
-    if not share:
-        return {"success": False, "message": "Task share not found"}
-    
-    if share["recipientId"] != user_id:
-        return {"success": False, "message": "Not authorized"}
-    
-    if share["status"] != "pending":
-        return {"success": False, "message": f"Task share already {share['status']}"}
-    
-    db.team_task_shares.update_one(
-        {"id": share_id},
-        {"$set": {"status": "rejected", "updatedAt": datetime.utcnow()}}
-    )
-    
-    return {"success": True, "message": "Team task share rejected"}
-
-
 # ======================== TEAM STATS & LEADERBOARD ========================
 
 def get_team_stats(db, team_id: str) -> Dict:
-    """Get aggregated team stats"""
+    """
+    Team totals (v2): the sum of each member's ledger points and completed
+    challenges since they joined this team. Points earned before joining, or
+    by people who left, don't count.
+    """
     team = db.teams.find_one({"id": team_id})
     if not team:
         return {}
-    
-    members = list(db.team_members.find({"teamId": team_id}))
-    user_ids = [m["userId"] for m in members]
-    
-    # Aggregate stats for all team members
+
     total_points = 0
-    tasks_completed = 0
-    
-    for user_id in user_ids:
-        from rewards_system import get_user_profile
-        profile = get_user_profile(db, user_id)
-        total_points += profile.get("totalPoints", 0)
-        tasks_completed += profile.get("tasksCompleted", 0)
-    
-    # Calculate CO2 saved with real task impact
-    pipeline = [
-        {"$match": {"userId": {"$in": user_ids}, "isCompleted": True}},
-        {"$group": {"_id": None, "totalCo2": {"$sum": {"$ifNull": ["$co2Kg", 0.3]}}}}
-    ]
-    result = list(db.tasks.aggregate(pipeline))
-    co2_saved = round(result[0]["totalCo2"], 2) if result else 0.0
-    
+    challenges_completed = 0
+    for membership in db.team_members.find({"teamId": team_id}):
+        activity = member_activity_since_joining(db, membership)
+        total_points += activity["pointsSinceJoining"]
+        challenges_completed += activity["challengesCompletedSinceJoining"]
+
     return {
         "teamId": team_id,
         "teamName": team["name"],
         "memberCount": team["memberCount"],
         "totalPoints": total_points,
-        "tasksCompleted": tasks_completed,
-        "co2Saved": co2_saved
+        "challengesCompleted": challenges_completed,
     }
 
 
-def get_team_leaderboard(db, team_id: str) -> List[Dict]:
-    """Get leaderboard for team members (hides banned users)"""
-    members = list(db.team_members.find({"teamId": team_id}))
-    
-    # Get banned user IDs to hide from leaderboard
+LEADERBOARD_PERIODS = ("all", "month")
+
+
+def month_start(now: Optional[datetime] = None) -> datetime:
+    moment = now or datetime.utcnow()
+    return datetime(moment.year, moment.month, 1)
+
+
+def get_team_leaderboard(db, team_id: str, period: str = "all", now: Optional[datetime] = None) -> List[Dict]:
+    """
+    Team leaderboard (v2): current members ranked by points.
+      "all"    points since they joined this team (as before; no season reset)
+      "month"  points this calendar month (UTC), counted from when they joined
+               if that was later
+    `points` / `challengesCompleted` are for the period; pointsSinceJoining and
+    challengesCompletedSinceJoining are always all time. Banned users are hidden.
+    """
+    from challenge_system import count_completed
+    from points_ledger import total_points, last_entry_at
     from social_system import get_banned_user_ids
+    if period not in LEADERBOARD_PERIODS:
+        raise ValueError(period)
     banned_users = set(get_banned_user_ids(db))
-    
+    start = month_start(now)
+
     leaderboard = []
-    for m in members:
-        # Skip banned users
+    for m in db.team_members.find({"teamId": team_id}):
         if m["userId"] in banned_users:
             continue
-        
         user_profile = db.user_profiles.find_one({"userId": m["userId"]})
-        
-        from rewards_system import get_user_profile
-        stats = get_user_profile(db, m["userId"])
-        
+        activity = member_activity_since_joining(db, m)
+        if period == "month":
+            joined = m.get("joinedAt")
+            since = max(joined, start) if joined else start
+            points = total_points(db, m["userId"], since=since)
+            completed = count_completed(db, m["userId"], since=since)
+        else:
+            since = m.get("joinedAt")
+            points = activity["pointsSinceJoining"]
+            completed = activity["challengesCompletedSinceJoining"]
+        reached = last_entry_at(db, m["userId"], since=since) if points else None
         leaderboard.append({
             "userId": m["userId"],
-            "displayName": user_profile.get("displayName", "GreenHabit User") if user_profile else "GreenHabit User",
+            "displayName": user_profile.get("displayName", "Anonymous") if user_profile else "Anonymous",
             "role": m["role"],
-            "totalPoints": stats.get("totalPoints", 0),
-            "tasksCompleted": stats.get("tasksCompleted", 0)
+            **activity,
+            "points": points,
+            "challengesCompleted": completed,
+            "_reached": reached,
         })
-    
-    # Sort by total points descending
-    leaderboard.sort(key=lambda x: x["totalPoints"], reverse=True)
-    
-    # Add rank
+
+    # Equal points share a rank (#2, #2, then #4); among them, whoever reached
+    # the points first is listed first.
+    far = datetime.max.replace(tzinfo=None)
+    def reached_key(entry):
+        when = entry["_reached"]
+        return when.replace(tzinfo=None) if when else far
+    leaderboard.sort(key=lambda x: (-x["points"], reached_key(x), x["displayName"].lower()))
     for i, entry in enumerate(leaderboard):
-        entry["rank"] = i + 1
-    
+        previous = leaderboard[i - 1] if i else None
+        entry["rank"] = previous["rank"] if previous and previous["points"] == entry["points"] else i + 1
+    for entry in leaderboard:
+        when = entry.pop("_reached")
+        entry["reachedAt"] = when.isoformat() if when else None
     return leaderboard
 
 
@@ -852,7 +826,14 @@ def update_team_settings(db, team_id: str, user_id: str, settings_data: Dict) ->
     for key, value in settings_data.items():
         if key not in valid_setting_keys:
             continue  # Ignore unknown keys
-        if value not in VALID_ROLES:
+        if key == "allowSuggestions":
+            if not isinstance(value, bool):
+                return {"success": False, "message": "allowSuggestions is true or false"}
+        elif key == "suggestionDailyLimit":
+            low, high = SUGGESTION_LIMIT_RANGE
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                return {"success": False, "message": f"The daily suggestion limit is {low} to {high}"}
+        elif value not in VALID_ROLES:
             return {"success": False, "message": f"Invalid role '{value}' for {key}"}
         update_fields[key] = value
     
@@ -979,7 +960,7 @@ def transfer_ownership(db, team_id: str, creator_id: str, new_owner_id: str) -> 
     
     # Update team's creatorId field
     new_owner_profile = db.user_profiles.find_one({"userId": new_owner_id})
-    new_owner_name = new_owner_profile.get("displayName", "GreenHabit User") if new_owner_profile else "GreenHabit User"
+    new_owner_name = new_owner_profile.get("displayName", "Anonymous") if new_owner_profile else "Anonymous"
     
     db.teams.update_one(
         {"id": team_id},
@@ -1015,6 +996,10 @@ def ensure_team_indexes(db):
         # Teams collection
         db.teams.create_index([("id", 1)], unique=True)
         db.teams.create_index([("creatorId", 1)])
+        # v2 join codes: unique among teams that have one
+        db.teams.create_index([("joinCode", 1)], unique=True,
+                              partialFilterExpression={"joinCode": {"$type": "string"}},
+                              name="team_join_code_unique")
         
         # Team members collection
         db.team_members.create_index([("teamId", 1)])
@@ -1029,17 +1014,96 @@ def ensure_team_indexes(db):
         db.team_invitations.create_index([("inviteeId", 1), ("status", 1)])
         db.team_invitations.create_index([("teamId", 1)])
         
-        # Team task shares collection
-        db.team_task_shares.create_index([("id", 1)], unique=True)
-        db.team_task_shares.create_index([("recipientId", 1), ("status", 1)])
-        db.team_task_shares.create_index([("teamId", 1)])
-        
         print("✅ Team system indexes created")
     except Exception as e:
         print(f"⚠️ Team index creation warning: {e}")
 
 
 # ======================== USER DELETION CLEANUP ========================
+
+# ======================== JOIN CODES (v2) ========================
+# A team can have one join code. Anyone with the code can join without an
+# invitation; the one-team-per-user rule still applies. Users allowed by
+# whoCanManageJoinCode (default admin and above; the owner always) can see,
+# regenerate and disable it.
+
+JOIN_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no I, L, O, 0, 1
+JOIN_CODE_LENGTH = 8
+
+
+def _new_join_code() -> str:
+    import secrets
+    return "".join(secrets.choice(JOIN_CODE_ALPHABET) for _ in range(JOIN_CODE_LENGTH))
+
+
+def normalize_join_code(raw) -> Optional[str]:
+    """Upper-case, spaces and dashes removed. None when it can't be a valid code."""
+    if not isinstance(raw, str):
+        return None
+    code = raw.strip().upper().replace(" ", "").replace("-", "")
+    if len(code) != JOIN_CODE_LENGTH or any(ch not in JOIN_CODE_ALPHABET for ch in code):
+        return None
+    return code
+
+
+def _require_join_code_manager(db, team_id: str, user_id: str) -> Dict:
+    team = db.teams.find_one({"id": team_id})
+    if not team:
+        raise HTTPException(status_code=404, detail="Team not found")
+    if not PermissionManager.get_member_role(db, team_id, user_id):
+        raise HTTPException(status_code=404, detail="Team not found")   # non-members can't probe ids
+    if not PermissionManager.can_perform(db, team_id, user_id, "manage_join_code"):
+        raise HTTPException(status_code=403, detail="You don't have permission to manage the join code")
+    return team
+
+
+def get_join_code(db, team_id: str, user_id: str) -> Optional[str]:
+    return _require_join_code_manager(db, team_id, user_id).get("joinCode")
+
+
+def regenerate_join_code(db, team_id: str, user_id: str) -> str:
+    """A new random code replaces the old one (the old one stops working at once)."""
+    from pymongo.errors import DuplicateKeyError
+    _require_join_code_manager(db, team_id, user_id)
+    for _ in range(10):
+        code = _new_join_code()
+        try:
+            db.teams.update_one({"id": team_id}, {"$set": {"joinCode": code, "joinCodeUpdatedAt": datetime.utcnow(),
+                                                           "updatedAt": datetime.utcnow()}})
+            return code
+        except DuplicateKeyError:          # astronomically unlikely; try another
+            continue
+    raise HTTPException(status_code=503, detail="Could not create a join code, please try again")
+
+
+def disable_join_code(db, team_id: str, user_id: str) -> None:
+    _require_join_code_manager(db, team_id, user_id)
+    db.teams.update_one({"id": team_id}, {"$set": {"joinCode": None, "joinCodeUpdatedAt": datetime.utcnow(),
+                                                   "updatedAt": datetime.utcnow()}})
+
+
+def join_team_with_code(db, user_id: str, raw_code) -> Dict:
+    """Join by code as a member. Unknown/disabled codes all get the same 404."""
+    from pymongo.errors import DuplicateKeyError
+    code = normalize_join_code(raw_code)
+    team = db.teams.find_one({"joinCode": code}) if code else None
+    if not team:
+        raise HTTPException(status_code=404, detail="Invalid or expired join code")
+    if db.team_members.find_one({"userId": user_id}):
+        raise HTTPException(status_code=409, detail="You are already in a team")
+    try:
+        db.team_members.insert_one({"teamId": team["id"], "userId": user_id, "role": "member",
+                                    "joinedAt": datetime.utcnow(), "joinedVia": "code"})
+    except DuplicateKeyError:              # joined another team concurrently
+        raise HTTPException(status_code=409, detail="You are already in a team")
+    db.teams.update_one({"id": team["id"]}, {"$inc": {"memberCount": 1}, "$set": {"updatedAt": datetime.utcnow()}})
+    import badge_system
+    badge_system.safe_check(db, user_id)                       # "Team Player"
+    # A pending invitation to this team is now moot.
+    db.team_invitations.update_many({"teamId": team["id"], "inviteeId": user_id, "status": "pending"},
+                                    {"$set": {"status": "accepted", "updatedAt": datetime.utcnow()}})
+    return {"success": True, "message": "You have joined the team", "teamId": team["id"], "teamName": team["name"]}
+
 
 def handle_user_deletion_teams(db, user_id: str) -> Dict:
     """
@@ -1061,10 +1125,17 @@ def handle_user_deletion_teams(db, user_id: str) -> Dict:
             db.teams.delete_one({"_id": team["_id"]})
             db.team_members.delete_many({"teamId": team_id})
             db.team_settings.delete_many({"teamId": team_id})
+            from challenge_system import delete_team_challenges
+            delete_team_challenges(db, team_id)
+            forget_team_extras(db, team_id)
             print(f"   - Disbanded team: {team.get('name', 'Unknown')}")
         
-        # Remove user from teams where they are a member (not creator)
+        # Remove user from teams where they are a member (not creator). No alumni
+        # entry: a deleted account also leaves every team's Alumni.
         db.team_members.delete_many({"userId": user_id})
+        db.team_alumni.delete_many({"userId": user_id})
+        import team_feed
+        team_feed.delete_user(db, user_id)
         
         # Delete pending invitations (sent + received)
         invitations_result = db.team_invitations.delete_many({

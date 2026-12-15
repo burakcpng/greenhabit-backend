@@ -116,7 +116,8 @@ async def send_ugc_report_notification(
     reason: str,
     report_id: Optional[str] = None,
     task_id: Optional[str] = None,  # ✅ Task-level reporting
-    task_title: Optional[str] = None  # ✅ Task-level reporting
+    task_title: Optional[str] = None,  # ✅ Task-level reporting
+    challenge: Optional[dict] = None   # v2: snapshot of a reported challenge
 ) -> dict:
     """
     Send a formatted UGC report notification with action buttons.
@@ -158,12 +159,18 @@ _Apple Guideline 1.2 Uyumluluğu_"""
 
     if task_id and task_title:
         message += f"\n\n📝 *Task Detayları:*\n• Task ID: `{task_id}`\n• Başlık: _{task_title}_"
+    if challenge:
+        message += (f"\n\n🏁 *Challenge:*\n• ID: `{challenge.get('challengeId')}`\n"
+                    f"• Kapsam: `{challenge.get('scope')}`" +
+                    (f"\n• Takım: `{challenge.get('teamId')}`" if challenge.get("teamId") else "") +
+                    f"\n• Başlık: {challenge.get('title')}")
     
     if report_id:
         message += f"\n📎 Rapor ID: `{report_id}`"
     
     # ✅ Inline Keyboard Buttons for instant moderation
     # NOTE: Telegram requires HTTPS URLs - iOS intercepts via Universal Links
+    # Catalog/team challenge reports have no user to view or ban.
     buttons = [[
         {
             "text": "👤 View Profile",
@@ -173,7 +180,7 @@ _Apple Guideline 1.2 Uyumluluğu_"""
             "text": "🚫 Ban User",
             "callback_data": f"ban_{reported_user_id}"
         }
-    ]]
+    ]] if reported_user_id else []
     
     return await send_message_with_buttons(message, buttons)
 

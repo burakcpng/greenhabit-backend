@@ -1,6 +1,6 @@
 from fastapi import FastAPI, APIRouter, HTTPException, Query, Body, Header, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 from datetime import datetime, date, timedelta
 from typing import List, Optional
 import os
@@ -13,11 +13,12 @@ from bson import ObjectId
 from db import get_db, sanitize_doc, sanitize_docs
 
 # Import external data files
-from task_templates import TASK_POOL, parse_co2_impact
 
-from learning_content import LEARNING_ARTICLES
 from utils.text_safety import ProfanityFilter # ✅ Apple Guideline 1.2 Compliance
 from auth_system import AuthSystem, get_current_user, is_moderator # ✅ NEW Secure Auth
+import auth_system as _auth_system
+# Every authenticated request checks the account still exists and isn't banned.
+_auth_system.account_db = lambda: get_db()
 from rate_limiter import check_rate_limit, check_toggle_cooldown, check_ip_rate_limit  # ✅ Security: Rate Limiting
 
 app = FastAPI(
@@ -46,6 +47,41 @@ app.add_middleware(
 
 # get_db, sanitize_doc, sanitize_docs are imported from db.py
 
+# ======================== DATABASE UNAVAILABLE → 503 ========================
+# Many endpoints end with `except Exception as e: raise HTTPException(500, ...)`.
+# When the real cause is an unreachable database (DatabaseUnavailable from
+# get_db, or a pymongo ConnectionFailure during a query), that 500 still carries
+# the original error in its exception chain. These handlers turn such responses
+# into one short 503 JSON body (no internal error text), with Retry-After.
+
+from fastapi.exception_handlers import http_exception_handler as _default_http_exception_handler
+from fastapi.responses import JSONResponse as _JSONResponse
+from pymongo.errors import ConnectionFailure as _ConnectionFailure
+from starlette.exceptions import HTTPException as _StarletteHTTPException
+from db import DB_UNAVAILABLE_DETAIL, RETRY_AFTER_SECONDS, is_database_unavailable
+
+
+def _db_unavailable_json(retry_after: Optional[str] = None) -> _JSONResponse:
+    return _JSONResponse(
+        status_code=503,
+        content={"detail": DB_UNAVAILABLE_DETAIL},
+        headers={"Retry-After": retry_after or str(RETRY_AFTER_SECONDS)},
+    )
+
+
+@app.exception_handler(_StarletteHTTPException)
+async def _http_exception_with_db_check(request: Request, exc: _StarletteHTTPException):
+    if exc.status_code >= 500 and is_database_unavailable(exc):
+        retry_after = (getattr(exc, "headers", None) or {}).get("Retry-After")
+        return _db_unavailable_json(retry_after)
+    return await _default_http_exception_handler(request, exc)
+
+
+@app.exception_handler(_ConnectionFailure)
+async def _uncaught_db_connection_failure(request: Request, exc: _ConnectionFailure):
+    # A pymongo connection error that no endpoint caught.
+    return _db_unavailable_json()
+
 def get_user_id(x_user_id: Optional[str] = Header(None)) -> str:
     """
     Get user ID from header
@@ -64,13 +100,12 @@ class CreateTaskPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     details: str = Field(..., max_length=1000)
     category: str
-    estimatedImpact: str = Field(..., max_length=200)
-    # ✅ ULTRATHINK FIX: Strictly bound custom metrics
-    co2Kg: Optional[float] = Field(None, ge=0.0, le=10.0)
     date: Optional[str] = None
     evidenceImagePath: Optional[str] = None  # ✅ FIX: Photo proof persistence
-    creatorType: Optional[str] = "user"  # ✅ Creator Attribution: "system" or "user"
-    sharedBy: Optional[str] = None  # ✅ Original creator userId (for profile-added tasks)
+    # No `creatorType` here: tasks created through this endpoint are always "user".
+    # Only server-side code paths may store "system".
+    # v2 step 1: no `sharedBy` here. A client-supplied creator id is never trusted
+    # (it would also trigger pushes to that user); only server-side share accepts set it.
     time: Optional[str] = None  # v1.5: optional "HH:mm" (floating wall-clock)
     reminderOffsets: Optional[List[int]] = None  # v1.5: minutes before `time`, max 2, needs a time
 
@@ -79,7 +114,7 @@ class UpdateTaskPayload(BaseModel):
     isCompleted: Optional[bool] = None
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     details: Optional[str] = Field(None, max_length=1000)
-    # ✅ ULTRATHINK FIX: Removed category, points, co2Kg, and estimatedImpact to make them immutable
+    # Category is immutable after creation (tasks carry no points in v2)
     evidenceImagePath: Optional[str] = None  # ✅ FIX: Photo proof persistence
     completionLocalDate: Optional[str] = None  # ✅ Streak v2: "YYYY-MM-DD" in user's local TZ
     timezoneIdentifier: Optional[str] = None   # ✅ Streak v2: IANA TZ (e.g. "Europe/Istanbul")
@@ -108,7 +143,6 @@ class CreateHabitPayload(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     details: str = Field("", max_length=1000)
     category: str
-    co2Kg: float = Field(..., ge=0.0, le=10.0)
     time: Optional[str] = None                 # "HH:mm" or null = all-day
     recurrence: HabitRecurrencePayload
     reminderOffsets: List[int] = Field(default_factory=list)  # minutes before `time`, max 2
@@ -120,7 +154,6 @@ class UpdateHabitPayload(BaseModel):
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     details: Optional[str] = Field(None, max_length=1000)
     category: Optional[str] = None
-    co2Kg: Optional[float] = Field(None, ge=0.0, le=10.0)
     time: Optional[str] = None                 # explicit null = make all-day
     recurrence: Optional[HabitRecurrencePayload] = None
     reminderOffsets: Optional[List[int]] = None
@@ -294,7 +327,6 @@ def login_with_google(payload: GoogleLoginPayload):
                     "userId": user_id,
                     "displayName": display_name,
                     "bio": "",
-                    "totalPoints": 0,
                     "createdAt": current_time
                 }},
                 upsert=True
@@ -327,39 +359,82 @@ def login_with_google(payload: GoogleLoginPayload):
 
 class DevLoginPayload(BaseModel):
     userId: str = Field(..., min_length=1, max_length=100)
-    displayName: Optional[str] = None
+    displayName: Optional[str] = Field(None, max_length=50)
 
-@api.post("/auth/dev-login")
-def dev_login(payload: DevLoginPayload):
+
+def _is_production() -> bool:
+    """
+    True when the server runs in production. Two independent signals; either one is enough:
+      - RENDER: set automatically by Render on every service, so the hosted backend
+        counts as production even if nobody configures anything.
+      - ENVIRONMENT=production (any case): an explicit switch for any other host.
+    """
+    if os.getenv("RENDER"):
+        return True
+    return os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+
+
+def _dev_login_enabled() -> bool:
+    """Dev login needs DEV_MODE to be exactly "1" AND a non-production environment."""
+    return os.getenv("DEV_MODE") == "1" and not _is_production()
+
+
+# Hidden from /docs and /openapi.json, and registered for every method so that,
+# when disabled, it answers exactly like a path that does not exist (404 for any
+# method, never a 405 that would reveal the route).
+_ALL_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+
+@api.api_route("/auth/dev-login", methods=_ALL_METHODS, include_in_schema=False)
+async def dev_login(request: Request):
     """
     Simulator-only login bypass. Skips Apple token verification.
-    SECURITY: Only available when DEV_MODE=1 environment variable is set.
-    Never set DEV_MODE on production deployments.
+
+    SECURITY:
+      - Enabled only with DEV_MODE == "1" outside production (see _dev_login_enabled).
+        Otherwise every request gets 404, before the body is even read, so a
+        missing or malformed body can't reveal the route through a 422.
+      - Only dev accounts: creates or logs into users marked isDevAccount=True /
+        auth_type="dev". A userId that belongs to any other account (Apple, Google,
+        email, or a profile without a dev marker) is refused.
     """
-    if not os.getenv("DEV_MODE"):
-        raise HTTPException(status_code=403, detail="Dev login is disabled")
+    if not _dev_login_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    if request.method != "POST":
+        raise HTTPException(status_code=405, detail="Method Not Allowed")
+
+    try:
+        payload = DevLoginPayload(**(await request.json()))
+    except Exception:
+        raise HTTPException(status_code=422, detail="Body must be JSON with userId (1-100 chars)")
 
     try:
         db = get_db()
         dev_user_id = payload.userId
         current_time = datetime.utcnow()
 
-        # Upsert user record
         user = db.users.find_one({"userId": dev_user_id})
+        if user is not None and user.get("isDevAccount") is not True:
+            raise HTTPException(status_code=403, detail="This userId belongs to a real account")
+        if user is None and db.user_profiles.find_one({"userId": dev_user_id}) is not None:
+            # A profile without a users record is never a dev account: don't adopt it.
+            raise HTTPException(status_code=403, detail="This userId belongs to a real account")
 
-        if not user:
+        if user is None:
             db.users.insert_one({
                 "userId": dev_user_id,
-                "appleUserId": dev_user_id,
+                "appleUserId": None,
+                "auth_type": "dev",
+                "isDevAccount": True,          # the marker every dev login checks
                 "displayName": payload.displayName or f"Test {dev_user_id}",
                 "createdAt": current_time,
                 "lastLogin": current_time,
                 "isVerified": True
             })
-            print(f"🧪 Dev: Created test user '{dev_user_id}'")
+            print(f"🧪 Dev: Created dev account '{dev_user_id}'")
         else:
             db.users.update_one(
-                {"userId": dev_user_id},
+                {"userId": dev_user_id, "isDevAccount": True},
                 {"$set": {"lastLogin": current_time}}
             )
             print(f"🧪 Dev: Welcome back '{dev_user_id}'")
@@ -371,6 +446,7 @@ def dev_login(payload: DevLoginPayload):
                 "userId": dev_user_id,
                 "displayName": payload.displayName or f"Test {dev_user_id}",
                 "bio": "",
+                "isDevAccount": True,
                 "createdAt": current_time
             }},
             upsert=True
@@ -390,7 +466,7 @@ def dev_login(payload: DevLoginPayload):
         raise
     except Exception as e:
         print(f"❌ Dev login failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Dev login failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Dev login failed")
 
 # ======================== EMAIL AUTH ========================
 
@@ -456,7 +532,6 @@ def email_register(payload: EmailRegisterPayload, request: Request):
             "userId": user_id,
             "displayName": username,
             "bio": "",
-            "totalPoints": 0,
             "createdAt": current_time
         }},
         upsert=True
@@ -482,8 +557,14 @@ def email_login(payload: EmailLoginPayload, request: Request):
         bcrypt.checkpw(payload.password.encode("utf-8"), _DUMMY_HASH)
         raise HTTPException(status_code=401, detail=_GENERIC_401)
 
-    stored_hash = user.get("passwordHash", "").encode("utf-8")
-    if not bcrypt.checkpw(payload.password.encode("utf-8"), stored_hash):
+    stored_hash = (user.get("passwordHash") or "").encode("utf-8")
+    try:
+        valid = bool(stored_hash) and bcrypt.checkpw(payload.password.encode("utf-8"), stored_hash)
+    except ValueError:                      # a malformed hash: a refusal, never a 500
+        valid = False
+    if not stored_hash:
+        bcrypt.checkpw(payload.password.encode("utf-8"), _DUMMY_HASH)   # same timing as a wrong password
+    if not valid:
         raise HTTPException(status_code=401, detail=_GENERIC_401)
 
     db.users.update_one({"userId": user["userId"]}, {"$set": {"lastLogin": datetime.utcnow()}})
@@ -540,7 +621,7 @@ def get_tasks(
             # Batch lookup creator profiles
             profiles = db.user_profiles.find({"userId": {"$in": list(shared_by_ids)}})
             for profile in profiles:
-                creator_names[profile["userId"]] = profile.get("displayName", "GreenHabit User")
+                creator_names[profile["userId"]] = profile.get("displayName", "Anonymous")
         
         # Add creatorId, creatorName, and creatorType to tasks
         for task in tasks:
@@ -557,7 +638,7 @@ def get_tasks(
                 # ✅ Shared task: Display original creator
                 task["creatorType"] = "user"
                 task["creatorId"] = shared_by
-                task["creatorName"] = creator_names.get(shared_by, "GreenHabit User")
+                task["creatorName"] = creator_names.get(shared_by, "Anonymous")
             else:
                 # ✅ User's own task: No external creator
                 task["creatorType"] = "user"
@@ -576,9 +657,22 @@ def get_tasks(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch tasks: {str(e)}")
 
-_ALLOWED_TASK_CATEGORIES = {
-    "Energy", "Water", "Waste", "Transport", "Food", "Digital", "Social", "Other"
-}
+# v2: tasks, habits, every share type and challenges use the same 8 categories.
+from challenge_system import (
+    CATEGORY_KEYS as _CHALLENGE_CATEGORY_KEYS,
+    CHALLENGE_CATEGORIES as _CHALLENGE_CATEGORIES,
+)
+_ALLOWED_TASK_CATEGORIES = set(_CHALLENGE_CATEGORY_KEYS)
+
+
+def _validate_task_category(category: Optional[str]):
+    """Category whitelist shared by tasks, habits and every kind of share (422 otherwise)."""
+    if category is not None and category not in _ALLOWED_TASK_CATEGORIES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid category '{category}'. "
+                   f"Allowed: {sorted(_ALLOWED_TASK_CATEGORIES)}"
+        )
 
 
 @api.post("/tasks", status_code=201)
@@ -601,12 +695,7 @@ def create_task(
             raise HTTPException(status_code=422, detail=str(e))
 
         # ✅ Category whitelist — reject unknown/arbitrary strings
-        if payload.category not in _ALLOWED_TASK_CATEGORIES:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid category '{payload.category}'. "
-                       f"Allowed: {sorted(_ALLOWED_TASK_CATEGORIES)}"
-            )
+        _validate_task_category(payload.category)
 
         # v1.5: optional time of day and reminders (same rules as habits)
         reminder_offsets = []
@@ -631,10 +720,6 @@ def create_task(
 
         task_id = str(uuid.uuid4())
 
-        server_co2 = payload.co2Kg if payload.co2Kg is not None else parse_co2_impact(payload.estimatedImpact)
-        import math
-        server_points = min(100, int(math.ceil(server_co2 * 10)))
-        
         task_dict = {
             "id": task_id,
             "userId": user_id,
@@ -642,12 +727,9 @@ def create_task(
             "details": payload.details,
             "category": payload.category,
             "date": task_date,
-            "points": server_points,
-            "estimatedImpact": payload.estimatedImpact,
-            "co2Kg": server_co2,
             "evidenceImagePath": payload.evidenceImagePath,  # ✅ FIX: Save photo proof path
-            "creatorType": payload.creatorType or "user",  # ✅ Creator Attribution
-            "sharedBy": payload.sharedBy,  # ✅ Original creator for profile-added tasks
+            "creatorType": "user",  # never taken from the client
+            "sharedBy": None,  # v2 step 1: never taken from the client
             "isCompleted": False,
             "completedAt": None,
             "createdAt": datetime.utcnow(),
@@ -893,10 +975,6 @@ def update_task(
                     {"_id": task["_id"], "userId": user_id},
                     update_ops
                 )
-            # ✅ ULTRATHINK FIX: Atomic score re-calculation when a task is un-completed
-            if is_toggling_completion and update_data.get("isCompleted") is False:
-                from rewards_system import sync_user_points
-                sync_user_points(db, user_id)
         
         # Build response
         response = {
@@ -908,11 +986,11 @@ def update_task(
             response["detached"] = True
             response["originHabitId"] = detach_habit_id
 
-        # If completing task, calculate rewards and check achievements
+        # If completing task: streak day and badges (v2: tasks and habits give no points)
         if is_completing_task and result.modified_count > 0:
             from streak_system import record_completion, InvalidCompletionError, safe_streak_fallback
-            from rewards_system import calculate_rewards, check_new_achievements
-            
+            import badge_system
+
             # ✅ Streak v3: Record completion with timezone safety
             local_date = payload.completionLocalDate or task.get("date", date.today().isoformat())
             tz_id = payload.timezoneIdentifier or "UTC"
@@ -924,25 +1002,9 @@ def update_task(
                 # ✅ v3 FIX: Return STORED streak, never hardcode 0
                 streak_info = safe_streak_fallback(db, user_id)
             
-            # Calculate rewards with the streak value
-            rewards = calculate_rewards(db, user_id, task, streak_info.get("currentStreak", 0))
-            
-            # ✅ ULTRATHINK FIX: Persist calculated bonuses to the task permanently
-            db.tasks.update_one(
-                {"_id": result.upserted_id} if result.upserted_id else (
-                    {"id": task_id, "userId": user_id} if "id" in task else {"_id": getattr(task, "_id", task.get("_id")), "userId": user_id}
-                ),
-                {"$set": {
-                    "earnedPoints": rewards.get("earnedPoints", task.get("points", 10)),
-                    "bonuses": rewards.get("bonuses", {})
-                }}
-            )
-            
-            # Check for new achievements
-            new_achievements = check_new_achievements(db, user_id, streak_info.get("currentStreak", 0))
-            
-            response["rewards"] = rewards
-            response["newAchievements"] = new_achievements
+            # Badges: the streak ones can unlock from tasks too.
+            response["newBadges"] = badge_system.check(db, user_id)
+            response["streakMilestone"] = badge_system.streak_milestone(streak_info)
             response["streakInfo"] = streak_info
             response["celebration"] = True  # Frontend trigger
             
@@ -965,17 +1027,7 @@ def update_task(
                         "Streak Milestone! 🔥",
                         f"Awesome! You've reached a {current_streak}-day eco streak!"
                     ))
-                
-                # 2. TASK SUBMISSION NOTIFICATION: Trigger if task was shared by a team member
-                shared_by_id = task.get("sharedBy")
-                if shared_by_id and shared_by_id != user_id:
-                    task_title = task.get("title", "a shared task")
-                    asyncio.create_task(send_push_notification(
-                        db,
-                        shared_by_id,
-                        "Task Completed! ✅",
-                        f"{user_name} just completed '{task_title}'!"
-                    ))
+
             except Exception as push_err:
                 print(f"⚠️ Failed to queue push notification: {push_err}")
         
@@ -1015,10 +1067,6 @@ def bulk_delete_tasks_endpoint(
 
         result = bulk_delete_tasks(db, user_id, payload.taskIds)
         
-        # ✅ ULTRATHINK FIX: Atomic score re-calculation when tasks are bulk deleted
-        from rewards_system import sync_user_points
-        sync_user_points(db, user_id)
-        
         # ✅ ULTRATHINK: Never return 404 for bulk operations
         # Always return 200 with success/failure info in response body
         return result
@@ -1054,10 +1102,6 @@ def delete_task(
         if result.deleted_count == 0:
             raise HTTPException(status_code=404, detail="Task not found")
             
-        # ✅ ULTRATHINK FIX: Atomic score re-calculation when task is individually deleted
-        from rewards_system import sync_user_points
-        sync_user_points(db, user_id)
-        
         return {
             "success": True,
             "message": "Task deleted successfully"
@@ -1082,12 +1126,7 @@ def _validate_habit_content(title: Optional[str], details: Optional[str], catego
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
-    if category is not None and category not in _ALLOWED_TASK_CATEGORIES:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Invalid category '{category}'. "
-                   f"Allowed: {sorted(_ALLOWED_TASK_CATEGORIES)}"
-        )
+    _validate_task_category(category)
 
 
 @api.get("/habits")
@@ -1226,125 +1265,7 @@ def skip_habit_occurrence_endpoint(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to skip occurrence: {str(e)}")
 
-# ======================== STATS ROUTES ========================
-
-@api.get("/stats/weekly")
-def weekly_stats(tz_id: str = Query("UTC"), user_id: str = Depends(get_current_user)):
-    try:
-        db = get_db()
-        # user_id provided by Depends
-        
-        from streak_system import user_today
-        try:
-            today = user_today(tz_id)
-        except:
-            today = date.today()
-            
-        # Rolling last-7-days window (today-6 … today).
-        # Each entry carries its date + weekday label so both the
-        # home-screen chart (uses "day" label) and the widget
-        # (uses "date" field) render correctly.
-        window_start = today - timedelta(days=6)
-        
-        daily_stats = []
-        total_completed = 0
-        total_points = 0
-        total_co2 = 0.0
-        
-        day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        
-        for i in range(7):
-            day = window_start + timedelta(days=i)
-            day_str = day.isoformat()
-            
-            tasks = list(db.tasks.find({
-                "userId": user_id,
-                "date": day_str,
-                "isCompleted": True
-            }))
-            
-            completed = len(tasks)
-            points = sum(t.get("earnedPoints", t.get("points", 0)) for t in tasks)
-            
-            daily_stats.append({
-                "day": day_names[day.weekday()],
-                "date": day_str,
-                "completed": completed,
-                "points": points
-            })
-            
-            total_completed += completed
-            total_points += points
-            total_co2 += sum(t.get("co2Kg", 0.3) for t in tasks)
-        
-        return {
-            "days": daily_stats,
-            "totalCompleted": total_completed,
-            "totalPoints": total_points,
-            "co2Saved": round(total_co2, 2)
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch stats: {str(e)}")
-
-@api.get("/stats/monthly")
-def monthly_stats(tz_id: str = Query("UTC"), user_id: str = Depends(get_current_user)):
-    try:
-        db = get_db()
-        # user_id provided by Depends
-        
-        from streak_system import user_today
-        try:
-            today = user_today(tz_id)
-        except:
-            today = date.today()
-            
-        month_start = today.replace(day=1)
-        
-        weeks_data = []
-        total_completed = 0
-        total_points = 0
-        total_co2 = 0.0
-        
-        current_date = month_start
-        week_num = 1
-        
-        while current_date.month == today.month and current_date <= today and week_num <= 5:
-            week_end = min(current_date + timedelta(days=6), today)
-            
-            tasks = list(db.tasks.find({
-                "userId": user_id,
-                "date": {"$gte": current_date.isoformat(), "$lte": week_end.isoformat()},
-                "isCompleted": True
-            }))
-            
-            completed = len(tasks)
-            points = sum(t.get("earnedPoints", t.get("points", 0)) for t in tasks)
-            
-            weeks_data.append({
-                "week": week_num,
-                "completed": completed,
-                "points": points
-            })
-            
-            total_completed += completed
-            total_points += points
-            total_co2 += sum(t.get("co2Kg", 0.3) for t in tasks)
-            
-            current_date = week_end + timedelta(days=1)
-            week_num += 1
-        
-        return {
-            "weeks": weeks_data,
-            "totalCompleted": total_completed,
-            "totalPoints": total_points,
-            "co2Saved": round(total_co2, 2)
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch stats: {str(e)}")
+# v2: /stats/weekly and /stats/monthly were removed; profiles show challenge points instead.
 
 # ======================== PREFERENCES ROUTES ========================
 
@@ -1359,7 +1280,7 @@ async def get_preferences(user_id: str = Depends(get_current_user)):
             prefs = {
                 "userId": user_id,
                 "country": "EU",
-                "interests": ["Energy", "Water", "Waste", "Transport", "Food", "Digital", "Social"],
+                "interests": [key for key, _ in _CHALLENGE_CATEGORIES],
                 "language": "en"
             }
             db.preferences.insert_one(prefs)
@@ -1387,7 +1308,12 @@ async def update_preferences(
         if country:
             update_data["country"] = country
         if interests:
-            update_data["interests"] = interests
+            # v2: interests are challenge categories
+            unknown = [i for i in interests if i not in _ALLOWED_TASK_CATEGORIES]
+            if unknown:
+                raise HTTPException(status_code=422, detail=f"Unknown interests {unknown}. "
+                                                            f"Allowed: {sorted(_ALLOWED_TASK_CATEGORIES)}")
+            update_data["interests"] = list(dict.fromkeys(interests))
         if language:
             update_data["language"] = language
         
@@ -1407,68 +1333,7 @@ async def update_preferences(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to update preferences: {str(e)}")
 
-# ======================== LEARNING ROUTES ========================
-
-@api.get("/learning")
-async def get_learning(category: Optional[str] = Query(None)):
-    try:
-        db = get_db()
-        
-        count = db.learning.count_documents({})
-        if count == 0:
-            # Use imported learning articles
-            db.learning.insert_many(LEARNING_ARTICLES)
-        
-        query = {}
-        if category:
-            query["category"] = category
-        
-        items = list(db.learning.find(query).limit(100))
-        return sanitize_docs(items)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch learning content: {str(e)}")
-
-# ======================== AI ROUTES ========================
-
-@api.post("/ai/generate-tasks")
-async def generate_ai_tasks(tz: Optional[str] = Query(None)):
-    """Generate random eco-friendly tasks from different categories"""
-    # v1.5 TZ fix: with a valid tz the suggested date is the user's today;
-    # without it the legacy server date is kept.
-    from habit_system import resolve_tz
-    from streak_system import user_today
-    valid_tz = resolve_tz(tz)
-    today = (user_today(valid_tz) if valid_tz else date.today()).isoformat()
-    
-    # Generate 3-4 random tasks from ALL categories
-    all_categories = list(TASK_POOL.keys())  # Dynamic: ["Transport", "Energy", "Food", "Waste", "Water", "Digital", "Social"]
-    num_tasks = random.randint(3, 4)
-    selected_categories = random.sample(all_categories, k=min(num_tasks, len(all_categories)))
-    
-    generated_tasks = []
-    
-    for category in selected_categories:
-        # Pick random task from imported TASK_POOL
-        task_template = random.choice(TASK_POOL[category])
-        
-        task = {
-            "title": task_template["title"],
-            "details": task_template["details"],
-            "category": category,
-            "date": today,
-            "points": task_template["points"],
-            "estimatedImpact": task_template["estimatedImpact"],
-            "co2Kg": task_template.get("co2Kg", parse_co2_impact(task_template["estimatedImpact"]))
-        }
-        
-        generated_tasks.append(task)
-    
-    return {
-        "tasks": generated_tasks,
-        "count": len(generated_tasks)
-    }
+# v2: /ai/generate-tasks was replaced by GET /api/challenges/suggestions (challenge_routes.py).
 
 # ======================== LIFECYCLE HANDLERS ========================
 
@@ -1505,18 +1370,33 @@ def startup_event():
         except Exception as habit_idx_err:
             print(f"❌ Habit index creation failed: {habit_idx_err}")
 
+        # v2 challenges: catalog, instances and points ledger indexes.
+        # Isolated like the habit indexes.
+        try:
+            from challenge_system import ensure_challenge_indexes
+            from points_ledger import ensure_ledger_indexes
+            from suggestion_system import ensure_suggestion_indexes
+            from challenge_social import ensure_social_indexes
+            ensure_challenge_indexes(db)
+            ensure_ledger_indexes(db)
+            ensure_suggestion_indexes(db)
+            ensure_social_indexes(db)
+            from badge_system import ensure_badge_indexes
+            ensure_badge_indexes(db)
+            import challenge_sharing
+            import notification_prefs
+            challenge_sharing.ensure_indexes(db)
+            notification_prefs.ensure_indexes(db)
+            import team_feed
+            from team_system import ensure_alumni_indexes
+            team_feed.ensure_indexes(db)
+            ensure_alumni_indexes(db)
+        except Exception as challenge_idx_err:
+            print(f"❌ Challenge index creation failed: {challenge_idx_err}")
+
         # ✅ APNs: Validate push notification configuration
         from notification_system import validate_apns_config
         validate_apns_config()
-
-        # Seed emission factors only when both collections are empty
-        if db.ef_transport.count_documents({}) == 0 and db.ef_spend.count_documents({}) == 0:
-            try:
-                from seed_factors import seed as seed_emission_factors
-                from db import _mongo_client as _ef_client
-                seed_emission_factors(client=_ef_client)
-            except Exception as seed_err:
-                print(f"⚠️ Emission factor seed failed (non-blocking): {seed_err}")
     except Exception as e:
         print(f"❌ Database connection failed: {e}")
 
@@ -1545,41 +1425,34 @@ def get_profile(user_id: str = Depends(get_current_user)):
         # ✅ Streak v2: Read stored streak from user_profiles (O(1))
         profile["currentStreak"] = profile.get("currentStreak", 0)
         profile["longestStreak"] = profile.get("longestStreak", 0)
-        
+
+        # v2: points and level from the points ledger, completions from challenges
+        from points_ledger import level_for, total_points
+        from challenge_system import count_completed
+        points = total_points(db, user_id)
+        profile["totalPoints"] = points
+        profile["level"] = level_for(points)
+        profile["challengesCompleted"] = count_completed(db, user_id)
+        profile.pop("tasksCompleted", None)
+        profile.pop("totalTasksCompleted", None)
+
         return profile
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch profile: {str(e)}")
 
+@api.get("/badges")
+def get_badges(user_id: str = Depends(get_current_user)):
+    """Every badge with progress (current / target) and unlock dates; unlocks what is due."""
+    import badge_system
+    return badge_system.list_badges(get_db(), user_id)
+
+
 @api.get("/achievements")
 def get_achievements(user_id: str = Depends(get_current_user)):
-    """Get all achievements with unlock status"""
-    try:
-        db = get_db()
-        # user_id provided by Depends
-        
-        from rewards_system import ACHIEVEMENTS, get_user_profile
-        
-        profile = get_user_profile(db, user_id)
-        unlocked = set(profile.get("unlockedAchievements", []))
-        
-        achievements_list = []
-        for achievement_id, achievement in ACHIEVEMENTS.items():
-            achievements_list.append({
-                **achievement,
-                "unlocked": achievement_id in unlocked
-            })
-        
-        return {
-            "achievements": achievements_list,
-            "totalUnlocked": len(unlocked),
-            "totalAvailable": len(ACHIEVEMENTS)
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch achievements: {str(e)}")
+    """v2: the badges (the 19 old achievements are gone)."""
+    return get_badges(user_id)
 
 @api.get("/streak")
 def get_streak(
@@ -1703,6 +1576,24 @@ def _perform_full_deletion(user_id: str):
         habits_result = db.habits.delete_many({"userId": user_id})
         print(f"   1b. Deleted {habits_result.deleted_count} habits")
 
+        # v2 challenges: the user's list, points and own challenges go. Other
+        # users keep their copies and earned points; the link to this creator
+        # is cleared on their instances and ledger entries.
+        instances_result = db.user_challenges.delete_many({"userId": user_id})
+        ledger_result = db.points_ledger.delete_many({"userId": user_id})
+        from suggestion_system import delete_user_suggestions, withdraw_sources
+        from challenge_social import delete_user_social
+        delete_user_social(db, user_id)          # M10: their likes/adds (counters drop), and those on their challenges
+        withdraw_sources(db, [d["id"] for d in db.challenges.find({"scope": "user", "creatorId": user_id}, {"id": 1})])
+        delete_user_suggestions(db, user_id)
+        from badge_system import delete_user_badges
+        delete_user_badges(db, user_id)
+        own_challenges_result = db.challenges.delete_many({"scope": "user", "creatorId": user_id})
+        db.user_challenges.update_many({"sourceCreatorId": user_id}, {"$set": {"sourceCreatorId": None}})
+        db.points_ledger.update_many({"refs.sourceCreatorId": user_id}, {"$set": {"refs.sourceCreatorId": None}})
+        print(f"   1c. Deleted {instances_result.deleted_count} challenge instances, "
+              f"{ledger_result.deleted_count} ledger entries, {own_challenges_result.deleted_count} own challenges")
+
         prefs_result = db.preferences.delete_many({"userId": user_id})
         print(f"   2. Deleted {prefs_result.deleted_count} preferences")
         
@@ -1743,12 +1634,13 @@ def _perform_full_deletion(user_id: str):
         })
         print(f"  10. Deleted {blocks_result.deleted_count} block records")
         
-        # ── Phase 8: Anonymize Shared Content ──────────────────
-        shared_result = db.shared_tasks.update_many(
-            {"creatorId": user_id},
-            {"$set": {"creatorId": "[deleted]"}}
-        )
-        print(f"  11. Anonymized {shared_result.modified_count} shared tasks")
+        # ── Phase 8: Shares (challenge shares; old task-sharing records) ──
+        import challenge_sharing
+        import notification_prefs
+        challenge_sharing.delete_user(db, user_id)
+        notification_prefs.delete_user(db, user_id)
+        shared_result = db.shared_tasks.delete_many({"creatorId": user_id})
+        print(f"  11. Deleted {shared_result.deleted_count} old shared-task links")
         
         reports_reporter = db.reports.update_many(
             {"reporterId": user_id},
@@ -1760,11 +1652,10 @@ def _perform_full_deletion(user_id: str):
         )
         print(f"  12. Anonymized {reports_reporter.modified_count + reports_reported.modified_count} report records")
         
-        task_shares_result = db.task_shares.update_many(
-            {"senderId": user_id},
-            {"$set": {"senderId": "[deleted]"}}
-        )
-        print(f"  13. Anonymized {task_shares_result.modified_count} task shares")
+        task_shares_result = db.task_shares.delete_many(
+            {"$or": [{"senderId": user_id}, {"recipientId": user_id}]})
+        db.team_task_shares.delete_many({"$or": [{"senderId": user_id}, {"recipientId": user_id}]})
+        print(f"  13. Deleted {task_shares_result.deleted_count} old task shares")
         
         # ── Phase 9: Identity Record (LAST) ────────────────────
         user_result = db.users.delete_one({"userId": user_id})
@@ -1800,71 +1691,6 @@ def delete_user_account(user_id: str = Depends(get_current_user)):
 
 
 
-
-# ======================== NEW: SHARING ROUTES ========================
-
-class ShareTaskPayload(BaseModel):
-    title: str = Field(..., min_length=1, max_length=200)
-    details: str = Field(..., max_length=1000)
-    category: str
-    points: int = Field(..., ge=0, le=1000)
-    estimatedImpact: str = Field(..., max_length=200)
-
-def generate_share_id():
-    """Generate a short 6-character ID"""
-    chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # Removed ambiguous chars (I, 1, O, 0)
-    return "".join(random.choice(chars) for _ in range(6))
-
-@api.post("/share")
-def share_task(payload: ShareTaskPayload, user_id: str = Depends(get_current_user)):
-    """Create a short share link for a task"""
-    try:
-        db = get_db()
-        # user_id provided by Depends
-        
-        # Generate unique ID
-        share_id = generate_share_id()
-        while db.shared_tasks.find_one({"shareId": share_id}):
-            share_id = generate_share_id()
-        
-        share_doc = {
-            "shareId": share_id,
-            "creatorId": user_id,
-            "title": payload.title,
-            "details": payload.details,
-            "category": payload.category,
-            "points": payload.points,
-            "estimatedImpact": payload.estimatedImpact,
-            "createdAt": datetime.utcnow()
-        }
-        
-        db.shared_tasks.insert_one(share_doc)
-        
-        return {
-            "success": True,
-            "shareId": share_id,
-            "shareUrl": f"https://greenhabit-backend.onrender.com/share/{share_id}"
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to share task: {str(e)}")
-
-@api.get("/share/{share_id}")
-def get_shared_task(share_id: str):
-    """Get shared task details"""
-    try:
-        db = get_db()
-        
-        task = db.shared_tasks.find_one({"shareId": share_id})
-        if not task:
-            raise HTTPException(status_code=404, detail="Shared task not found")
-        
-        return sanitize_doc(task)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch shared task: {str(e)}")
 
 # ======================== SOCIAL SYSTEM ROUTES ========================
 
@@ -2295,9 +2121,10 @@ def update_privacy_endpoint(
 # Apple Guideline 1.2 Compliance: User-generated content moderation
 
 class ReportUserPayload(BaseModel):
-    reportedUserId: str
-    contentType: str = Field(..., description="bio, name, post, profile")
+    reportedUserId: Optional[str] = None   # optional when challengeId is given
+    contentType: str = Field("profile", description="bio, name, post, profile, task, challenge")
     reason: str = Field(..., description="harassment, spam, inappropriate_content")
+    challengeId: Optional[str] = None      # v2: report a challenge (snapshot taken server-side)
 
 class BlockUserPayload(BaseModel):
     blockedUserId: str
@@ -2316,20 +2143,40 @@ async def report_user_endpoint(
         check_rate_limit(user_id, "report")
         
         db = get_db()
-        
+
+        reported_user_id = payload.reportedUserId
+        content_type = payload.contentType
+        snapshot = None
+        if payload.challengeId:
+            # v2: the snapshot comes from the database, never from the client.
+            # Looked up in the threadpool: this endpoint is async.
+            from starlette.concurrency import run_in_threadpool
+            from challenge_system import report_snapshot
+            snapshot = await run_in_threadpool(report_snapshot, db, payload.challengeId)
+            if snapshot is None:
+                raise HTTPException(status_code=404, detail="Challenge not found")
+            content_type = "challenge"
+            # A user challenge reports its creator; catalog/team ones have no user.
+            reported_user_id = snapshot["creatorId"] if snapshot["scope"] == "user" else None
+        elif not reported_user_id:
+            raise HTTPException(status_code=422, detail="reportedUserId or challengeId is required")
+
         # Prevent self-reporting
-        if payload.reportedUserId == user_id:
+        if reported_user_id == user_id:
             raise HTTPException(status_code=400, detail="Cannot report yourself")
-        
+
         # Create report document
         report_doc = {
             "reporterId": user_id,
-            "reportedUserId": payload.reportedUserId,
-            "contentType": payload.contentType,
+            "reportedUserId": reported_user_id,
+            "contentType": content_type,
             "reason": payload.reason,
             "status": "pending",
             "createdAt": datetime.utcnow()
         }
+        if snapshot:
+            report_doc["challengeId"] = snapshot["challengeId"]
+            report_doc["challengeSnapshot"] = snapshot
         
         result = db.reports.insert_one(report_doc)
         report_id = str(result.inserted_id)
@@ -2339,10 +2186,11 @@ async def report_user_endpoint(
             from telegram_notifications import send_ugc_report_notification
             await send_ugc_report_notification(
                 reporter_id=user_id,
-                reported_user_id=payload.reportedUserId,
-                content_type=payload.contentType,
+                reported_user_id=reported_user_id,
+                content_type=content_type,
                 reason=payload.reason,
-                report_id=report_id
+                report_id=report_id,
+                challenge=snapshot,
             )
         except Exception as telegram_error:
             print(f"⚠️ Telegram notification failed (non-blocking): {telegram_error}")
@@ -2425,145 +2273,6 @@ def get_blocked_users_endpoint(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch blocked users: {str(e)}")
 
-# ======================== TASK SHARING ROUTES ========================
-
-class TaskSharePayload(BaseModel):
-    recipientId: str
-    title: str
-    details: str = ""
-    category: str = "Other"
-    points: int = 10
-    estimatedImpact: Optional[str] = None
-    photoData: Optional[str] = None   # base64 JPEG from sender's device
-
-@api.post("/shares")
-async def create_share(
-    payload: TaskSharePayload,
-    user_id: str = Depends(get_current_user)
-):
-    """Send a task to a friend"""
-    try:
-        db = get_db()
-        from task_sharing import create_task_share
-        from block_system import is_blocked
-        
-        # ✅ Apple 1.2: Block guard — cannot send task to blocked user
-        if is_blocked(db, user_id, payload.recipientId):
-            raise HTTPException(status_code=403, detail="Interaction not allowed due to block relationship")
-        
-        task_data = {
-            "title": payload.title,
-            "details": payload.details,
-            "category": payload.category,
-            "points": payload.points,
-            "estimatedImpact": payload.estimatedImpact,
-            "photoData": payload.photoData
-        }
-
-        result = await create_task_share(db, user_id, payload.recipientId, task_data)
-        
-        if not result["success"]:
-            raise HTTPException(status_code=400, detail=result["message"])
-        
-        return result
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to share task: {str(e)}")
-
-@api.get("/shares/incoming")
-def get_incoming(
-    status: Optional[str] = Query("pending"),
-    user_id: str = Depends(get_current_user)
-):
-    """Get incoming task shares"""
-    try:
-        db = get_db()
-        from task_sharing import get_incoming_shares
-        
-        shares = get_incoming_shares(db, user_id, status)
-        return {"shares": shares, "count": len(shares)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch shares: {str(e)}")
-
-@api.get("/shares/sent")
-def get_sent(user_id: str = Depends(get_current_user)):
-    """Get sent task shares"""
-    try:
-        db = get_db()
-        from task_sharing import get_sent_shares
-        
-        shares = get_sent_shares(db, user_id)
-        return {"shares": shares, "count": len(shares)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch shares: {str(e)}")
-
-@api.get("/shares/pending-count")
-def get_pending(user_id: str = Depends(get_current_user)):
-    """Get count of pending incoming shares"""
-    try:
-        db = get_db()
-        from task_sharing import get_pending_count
-        
-        count = get_pending_count(db, user_id)
-        return {"count": count}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch count: {str(e)}")
-
-@api.patch("/shares/{share_id}/accept")
-def accept_share_endpoint(
-    share_id: str,
-    localDate: Optional[str] = Query(None, description="Recipient's local date (YYYY-MM-DD)"),
-    user_id: str = Depends(get_current_user)
-):
-    """Accept a shared task.
-
-    localDate: the recipient's local calendar date so the created task appears
-    on the correct day in their Tasks list regardless of timezone.
-    """
-    try:
-        db = get_db()
-        from task_sharing import accept_share
-
-        result = accept_share(db, share_id, user_id, local_date=localDate)
-
-        if not result["success"]:
-            raise HTTPException(status_code=400, detail=result["message"])
-
-        return result
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to accept share: {str(e)}")
-
-@api.patch("/shares/{share_id}/reject")
-def reject_share_endpoint(
-    share_id: str,
-    user_id: str = Depends(get_current_user)
-):
-    """Reject a shared task"""
-    try:
-        db = get_db()
-        from task_sharing import reject_share
-        
-        result = reject_share(db, share_id, user_id)
-        
-        if not result["success"]:
-            raise HTTPException(status_code=400, detail=result["message"])
-        
-        return result
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to reject share: {str(e)}")
-
-
 # ======================== TEAM ROUTES ========================
 
 class CreateTeamPayload(BaseModel):
@@ -2576,11 +2285,9 @@ class InviteToTeamPayload(BaseModel):
     userId: str
 
 class ShareTaskToTeamPayload(BaseModel):
-    title: str
-    details: str = ""
-    category: str = "Other"
-    points: int = 10
-    estimatedImpact: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=200)   # same limits as POST /tasks
+    details: str = Field("", max_length=1000)
+    category: str = "other"
 
 # --- Team CRUD ---
 
@@ -2634,6 +2341,13 @@ def get_my_team_endpoint(user_id: str = Depends(get_current_user)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get team: {str(e)}")
 
+def _require_team_member(db, team_id: str, user_id: str) -> None:
+    """Team reads are for members only. Everyone else gets the same 404 as for a
+    team that doesn't exist, so team ids can't be probed."""
+    if not db.team_members.find_one({"teamId": team_id, "userId": user_id}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Team not found")
+
+
 @api.get("/teams/{team_id}")
 def get_team_endpoint(
     team_id: str,
@@ -2643,6 +2357,7 @@ def get_team_endpoint(
     try:
         db = get_db()
         from team_system import get_team, get_team_members
+        _require_team_member(db, team_id, user_id)
         
         team = get_team(db, team_id)
         if not team:
@@ -2854,94 +2569,6 @@ def reject_invitation_endpoint(
 
 # --- Team Task Sharing ---
 
-@api.post("/teams/{team_id}/share-task")
-async def share_task_to_team_endpoint(
-    team_id: str,
-    payload: ShareTaskToTeamPayload,
-    user_id: str = Depends(get_current_user)
-):
-    """Share task to all team members (creator only)"""
-    try:
-        db = get_db()
-        from team_system import share_task_to_team
-        
-        task_data = {
-            "title": payload.title,
-            "details": payload.details,
-            "category": payload.category,
-            "points": payload.points,
-            "estimatedImpact": payload.estimatedImpact
-        }
-        
-        result = await share_task_to_team(db, team_id, user_id, task_data)
-        
-        if not result["success"]:
-            raise HTTPException(status_code=400, detail=result["message"])
-        
-        return result
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to share task: {str(e)}")
-
-@api.get("/teams/tasks/incoming")
-def get_pending_team_tasks_endpoint(user_id: str = Depends(get_current_user)):
-    """Get pending team task shares for current user"""
-    try:
-        db = get_db()
-        from team_system import get_pending_team_tasks
-        
-        tasks = get_pending_team_tasks(db, user_id)
-        return {"tasks": tasks, "count": len(tasks)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get team tasks: {str(e)}")
-
-@api.patch("/teams/tasks/{share_id}/accept")
-def accept_team_task_endpoint(
-    share_id: str,
-    user_id: str = Depends(get_current_user)
-):
-    """Accept team task share"""
-    try:
-        db = get_db()
-        from team_system import accept_team_task
-        
-        result = accept_team_task(db, share_id, user_id)
-        
-        if not result["success"]:
-            raise HTTPException(status_code=400, detail=result["message"])
-        
-        return result
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to accept task: {str(e)}")
-
-@api.patch("/teams/tasks/{share_id}/reject")
-def reject_team_task_endpoint(
-    share_id: str,
-    user_id: str = Depends(get_current_user)
-):
-    """Reject team task share"""
-    try:
-        db = get_db()
-        from team_system import reject_team_task
-        
-        result = reject_team_task(db, share_id, user_id)
-        
-        if not result["success"]:
-            raise HTTPException(status_code=400, detail=result["message"])
-        
-        return result
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to reject task: {str(e)}")
-
-# --- Team Stats & Leaderboard ---
-
 @api.get("/teams/{team_id}/stats")
 def get_team_stats_endpoint(
     team_id: str,
@@ -2951,6 +2578,7 @@ def get_team_stats_endpoint(
     try:
         db = get_db()
         from team_system import get_team_stats
+        _require_team_member(db, team_id, user_id)
         
         stats = get_team_stats(db, team_id)
         if not stats:
@@ -2965,15 +2593,17 @@ def get_team_stats_endpoint(
 @api.get("/teams/{team_id}/leaderboard")
 def get_team_leaderboard_endpoint(
     team_id: str,
+    period: str = Query("all", pattern="^(all|month)$"),
     user_id: str = Depends(get_current_user)
 ):
-    """Get team leaderboard"""
+    """Team leaderboard: period=all (points since joining, the default) or month (this calendar month, UTC)."""
     try:
         db = get_db()
         from team_system import get_team_leaderboard
+        _require_team_member(db, team_id, user_id)
         
-        leaderboard = get_team_leaderboard(db, team_id)
-        return {"leaderboard": leaderboard, "count": len(leaderboard)}
+        leaderboard = get_team_leaderboard(db, team_id, period)
+        return {"leaderboard": leaderboard, "count": len(leaderboard), "period": period}
     except HTTPException:
         raise
     except Exception as e:
@@ -2987,6 +2617,10 @@ class UpdateTeamSettingsPayload(BaseModel):
     whoCanShareTasks: Optional[str] = None
     whoCanRemoveMembers: Optional[str] = None
     whoCanChangeSettings: Optional[str] = None
+    whoCanManageChallenges: Optional[str] = None
+    whoCanManageJoinCode: Optional[str] = None
+    allowSuggestions: Optional[StrictBool] = None
+    suggestionDailyLimit: Optional[StrictInt] = None
 
 class UpdateTeamInfoPayload(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=50)
@@ -3009,6 +2643,7 @@ def get_team_settings_endpoint(
     try:
         db = get_db()
         from team_system import get_team_settings_data
+        _require_team_member(db, team_id, user_id)
         
         result = get_team_settings_data(db, team_id, user_id)
         if not result.get("success", False):
@@ -3183,6 +2818,10 @@ def get_calendar_endpoint(
             except Exception as habit_err:
                 print(f"⚠️ Habit calendar counts failed (non-blocking): {habit_err}")
 
+        # v2: challenges planned / completed per day (tasks and habits stay in "days")
+        from challenge_system import calendar_challenge_counts
+        calendar_data["challengeCounts"] = calendar_challenge_counts(db, user_id, year, month)
+
         return calendar_data
     except HTTPException:
         raise
@@ -3202,7 +2841,7 @@ def export_tasks_endpoint(
     month: int = Query(...),
     user_id: str = Depends(get_current_user)
 ):
-    """Get all completed tasks for export (PDF generation)"""
+    """Completed tasks and completed challenges of a month, for export (PDF generation)."""
     try:
         db = get_db()
         
@@ -3212,20 +2851,20 @@ def export_tasks_endpoint(
             raise HTTPException(status_code=400, detail="Invalid year")
         
         from social_system import get_tasks_for_export
-        
-        tasks = get_tasks_for_export(db, user_id, year, month)
-        
-        # Calculate summary
-        total_points = sum(t.get("earnedPoints", t.get("points", 0)) for t in tasks)
-        co2_saved = round(sum(t.get("co2Kg", 0.3) for t in tasks), 2)
-        
+        from challenge_system import export_completed
+
+        tasks = get_tasks_for_export(db, user_id, year, month)          # v2: tasks carry no points
+        challenges = export_completed(db, user_id, year, month)
+
         return {
             "tasks": tasks,
             "count": len(tasks),
+            "challenges": [{**c, "completedAt": c["completedAt"].isoformat() + "Z" if c.get("completedAt") else None}
+                           for c in challenges],
+            "challengeCount": len(challenges),
             "year": year,
             "month": month,
-            "totalPoints": total_points,
-            "co2Saved": co2_saved
+            "totalPoints": sum(c["pointsEarned"] for c in challenges)    # points earned that month
         }
     except HTTPException:
         raise
@@ -3267,15 +2906,39 @@ from fastapi import Request
 # Get authorized Telegram chat ID from environment
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
+# Telegram sends the `secret_token` given to setWebhook in this header.
+TELEGRAM_SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
+
+
+def _telegram_secret_is_valid(received: Optional[str]) -> bool:
+    """
+    Constant-time check of the webhook secret against TELEGRAM_WEBHOOK_SECRET.
+    Fails closed: with the variable unset or empty, nothing is accepted.
+    The variable is read per request (not cached at import).
+    """
+    expected = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+    if not expected or not received:
+        return False
+    import hmac
+    return hmac.compare_digest(received.encode("utf-8"), expected.encode("utf-8"))
+
 
 @app.post("/api/telegram/webhook")
 async def telegram_webhook(request: Request):
     """
     Handle Telegram callback queries for moderation actions.
-    
-    Security: Only processes requests from the authorized TELEGRAM_CHAT_ID.
+
+    Security (two layers):
+      1. The X-Telegram-Bot-Api-Secret-Token header must match
+         TELEGRAM_WEBHOOK_SECRET (constant-time; rejected when unset).
+      2. The callback's from.id must be the authorized TELEGRAM_CHAT_ID.
     This endpoint handles "Ban User" button presses from UGC report notifications.
     """
+    # Layer 1: checked before the body is parsed, outside the try below.
+    if not _telegram_secret_is_valid(request.headers.get(TELEGRAM_SECRET_HEADER)):
+        print("⚠️ Telegram webhook rejected: missing or wrong secret token")
+        raise HTTPException(status_code=403, detail="Forbidden")
+
     try:
         data = await request.json()
         
@@ -3285,7 +2948,7 @@ async def telegram_webhook(request: Request):
             # Not a callback query - just acknowledge
             return {"ok": True}
         
-        # ✅ SECURITY: Verify sender is authorized
+        # ✅ SECURITY layer 2: Verify sender is authorized
         from_id = str(callback_query.get("from", {}).get("id", ""))
         
         if not TELEGRAM_CHAT_ID or from_id != TELEGRAM_CHAT_ID:
@@ -3428,31 +3091,33 @@ def get_ban_status(user_id: str = Depends(get_current_user)):
     Returns:
         isBanned: bool - Whether the user is currently banned
         appealUrl: str - Instagram URL for ban appeals
+
+    Never answers "not banned" when it could not check: an unreachable database
+    gives 503 (with Retry-After), any other failure 500. The app keeps its last
+    known ban state in both cases.
     """
     try:
         db = get_db()
-        
         user = db.users.find_one({"userId": user_id}, {"isBanned": 1})
-        is_banned = user.get("isBanned", False) if user else False
-        
-        return {
-            "isBanned": is_banned,
-            "appealUrl": "https://www.instagram.com/greenhabitofficial"
-        }
-        
+    except HTTPException:
+        raise                                   # DatabaseUnavailable → 503
     except Exception as e:
-        print(f"❌ Ban status check failed: {e}")
-        # Default to not banned on error (fail open for UX)
-        return {
-            "isBanned": False,
-            "appealUrl": "https://www.instagram.com/greenhabitofficial"
-        }
+        print(f"❌ Ban status check failed: {type(e).__name__}")
+        # A pymongo ConnectionFailure in the chain is turned into 503 by the
+        # app-wide handler above; anything else stays a 500.
+        raise HTTPException(status_code=500, detail="Could not check the ban status") from e
+    is_banned = bool(user.get("isBanned", False)) if user else False
+    return {
+        "isBanned": is_banned,
+        "appealUrl": "https://www.instagram.com/greenhabitofficial"
+    }
 
 
 app.include_router(api)
 
-from calc_router import calc_router
-app.include_router(calc_router)
+# v2 challenges (plain-def routes in challenge_routes.py)
+from challenge_routes import router as challenge_router
+app.include_router(challenge_router)
 
 
 
@@ -3468,8 +3133,8 @@ async def apple_app_site_association():
                 {
                     "appIDs": ["9264X3737M.burakcpng.GreenHabit"],
                     "components": [
-                        {"/": "/share/*", "comment": "Task Sharing"},
-                        {"/": "/user/*",  "comment": "User Profile (Moderation)"}
+                        {"/": "/user/*",  "comment": "User Profile (Moderation)"},
+                        {"/": "/join/*",  "comment": "Team join code (v2)"}
                     ]
                 }
             ]
@@ -3481,14 +3146,52 @@ async def apple_app_site_association():
 # ======================== USER PROFILE UNIVERSAL LINK ========================
 # Telegram requires HTTPS URLs - iOS intercepts this via Universal Links
 
+def _html_page_headers(script_nonce: Optional[str] = None) -> dict:
+    """
+    Security headers for the public HTML pages (/user/{id}, /share/{id}).
+    Nothing loads from anywhere; inline <style> is allowed. A page with an
+    inline script passes a per-response nonce: only that script may run.
+    """
+    script_src = f"; script-src 'nonce-{script_nonce}'" if script_nonce else ""
+    return {
+        "Content-Security-Policy": (
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+            "form-action 'none'; frame-ancestors 'none'" + script_src
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    }
+
+
+def _json_for_html(value) -> str:
+    """JSON that is safe inside an HTML <script> element: <, > and & are \\u-escaped."""
+    import json
+    return (json.dumps(value)
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
 @app.get("/user/{user_id}", response_class=HTMLResponse)
 def user_profile_redirect(user_id: str):
     """
     Universal Link endpoint for user profiles.
-    
+
     iOS: Universal Links intercept this → opens ProfileView(userId:)
     Browser: Shows HTML fallback with deep link button
+
+    Security: user_id comes straight from the URL. It is URL-encoded into the
+    deep link, HTML-escaped for the href, and handed to the redirect script as
+    JSON data (never interpolated into script code). A per-response CSP nonce
+    is the only way any script runs on this page.
     """
+    import secrets
+    from html import escape as _esc
+    from urllib.parse import quote as _url_quote
+
+    deep_link = f"greenhabit://user?id={_url_quote(str(user_id), safe='')}"
+    href = _esc(deep_link, quote=True)
+    link_json = _json_for_html({"deepLink": deep_link})
+    nonce = secrets.token_urlsafe(16)
+
     html_content = f"""
     <!DOCTYPE html>
     <html lang="en">
@@ -3533,172 +3236,140 @@ def user_profile_redirect(user_id: str):
         <div class="logo">🌿</div>
         <h1>Opening GreenHabit...</h1>
         <p>If the app doesn't open, tap the button below.</p>
-        <a id="openBtn" href="greenhabit://user?id={user_id}" class="btn">Open in App</a>
-        <script>
+        <a id="openBtn" href="{href}" class="btn">Open in App</a>
+        <script type="application/json" id="gh-link">{link_json}</script>
+        <script nonce="{nonce}">
             // Attempt custom scheme redirect via JS (meta-refresh is blocked by iOS Safari)
             setTimeout(function() {{
-                window.location.href = "greenhabit://user?id={user_id}";
+                var data = JSON.parse(document.getElementById("gh-link").textContent);
+                window.location.href = data.deepLink;
             }}, 300);
         </script>
     </body>
     </html>
     """
-    return HTMLResponse(content=html_content)
+    return HTMLResponse(content=html_content, headers=_html_page_headers(script_nonce=nonce))
 
-@app.get("/share/{share_id}", response_class=HTMLResponse)
-def share_landing_page(share_id: str):
-    """HTML Landing Page for when link is opened in browser"""
-    try:
-        db = get_db()
-        task = db.shared_tasks.find_one({"shareId": share_id})
-        
-        title = task.get('title', 'Eco Task') if task else "Eco Task"
-        points = task.get('points', 0) if task else 0
-        details = task.get('details', 'Join me on GreenHabit!') if task else ""
-        ios_url = f"greenhabit://share?id={share_id}" # Fallback custom scheme
-        universal_url = f"https://greenhabit-backend.onrender.com/share/{share_id}"
-        
-        app_store_id = os.getenv("APP_STORE_ID", "")
-        smart_banner_tag = f'<meta name="apple-itunes-app" content="app-id={app_store_id}, app-argument={universal_url}">' if app_store_id else ""
-        
-        html_content = f"""
-        <!DOCTYPE html>
-        <html lang="en">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-            
-            <title>{title} • GreenHabit</title>
-            <meta property="og:title" content="{title}">
-            <meta property="og:description" content="Earn {points} points and save carbon with GreenHabit!">
-            {smart_banner_tag}
-            
-            <style>
-                :root {{
-                    --bg-color: #0b1c2d;
-                    --card-bg: rgba(255, 255, 255, 0.08);
-                    --text-primary: #FFFFFF;
-                    --text-secondary: rgba(255, 255, 255, 0.6);
-                    --accent: #00E676;
-                    --accent-dim: rgba(0, 230, 118, 0.15);
-                }}
-                
-                body {{
-                    margin: 0;
-                    padding: 0;
-                    background-color: var(--bg-color);
-                    color: var(--text-primary);
-                    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-                    display: flex;
-                    flex-direction: column;
-                    align-items: center;
-                    justify-content: center;
-                    min-height: 100vh;
-                    -webkit-font-smoothing: antialiased;
-                }}
-                
-                .container {{
-                    width: 90%;
-                    max-width: 400px;
-                    text-align: center;
-                    padding: 40px 24px;
-                }}
-                
-                .logo {{
-                    width: 80px;
-                    height: 80px;
-                    background: linear-gradient(135deg, #00E676 0%, #00B359 100%);
-                    border-radius: 22px;
-                    margin: 0 auto 32px;
-                    box-shadow: 0 12px 24px rgba(0, 230, 118, 0.2);
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    font-size: 40px;
-                }}
-                
-                h1 {{
-                    font-size: 28px;
-                    font-weight: 700;
-                    margin: 0 0 12px;
-                    letter-spacing: -0.5px;
-                    line-height: 1.2;
-                }}
-                
-                .badge {{
-                    display: inline-block;
-                    background: var(--accent-dim);
-                    color: var(--accent);
-                    padding: 6px 14px;
-                    border-radius: 100px;
-                    font-size: 14px;
-                    font-weight: 600;
-                    margin-bottom: 24px;
-                }}
-                
-                p {{
-                    font-size: 16px;
-                    line-height: 1.5;
-                    color: var(--text-secondary);
-                    margin: 0 0 40px;
-                }}
-                
-                .btn {{
-                    display: block;
-                    width: 100%;
-                    padding: 16px;
-                    border-radius: 16px;
-                    font-size: 17px;
-                    font-weight: 600;
-                    text-decoration: none;
-                    transition: transform 0.1s ease, opacity 0.2s;
-                    box-sizing: border-box;
-                    cursor: pointer;
-                    margin-bottom: 16px;
-                }}
-                
-                .btn:active {{
-                    transform: scale(0.98);
-                }}
-                
-                .btn-primary {{
-                    background: var(--accent);
-                    color: #003b1c;
-                    box-shadow: 0 4px 12px rgba(0, 230, 118, 0.3);
-                }}
-                
-                .btn-secondary {{
-                    background: var(--card-bg);
-                    color: var(--text-primary);
-                    backdrop-filter: blur(10px);
-                    -webkit-backdrop-filter: blur(10px);
-                }}
+# The share page has no scripts, images or fonts: only inline <style> is allowed.
+_SHARE_PAGE_HEADERS = _html_page_headers()
 
-                .footer {{
-                    margin-top: 40px;
-                    font-size: 13px;
-                    color: var(--text-secondary);
-                    opacity: 0.5;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="logo">🌿</div>
-                
-                <h1>{title}</h1>
-                <div class="badge">+{points} Points</div>
-                
-                <p>{details}</p>
-                
-                <a href="{ios_url}" class="btn btn-primary">Open in GreenHabit</a>
-                <a href="#" class="btn btn-secondary">Download on App Store</a>
-                
-                <div class="footer">GreenHabit • Sustainable Living</div>
-            </div>
-        </body>
-        </html>
-        """
-        return HTMLResponse(content=html_content)
-    except Exception:
-        return HTMLResponse(content="<h1>Task not found</h1>", status_code=404)
+# Static status pages: placeholders are filled only from the fixed strings
+# below, never from the URL or the database.
+_SHARE_STATUS_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex">
+    <title>__TITLE__ • GreenHabit</title>
+    <style>
+        body { margin: 0; padding: 40px 20px; min-height: 100vh; display: flex; flex-direction: column;
+               align-items: center; justify-content: center; text-align: center;
+               background: #0b1c2d; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+        p { color: rgba(255,255,255,0.6); }
+    </style>
+</head>
+<body>
+    <div style="font-size: 64px">🌿</div>
+    <h1>__HEADING__</h1>
+    <p>__MESSAGE__</p>
+</body>
+</html>
+"""
+
+_SHARE_STATUS_TEXT = {
+    404: ("Link not found", "This link doesn't exist", "It may have been mistyped or removed."),
+    503: ("Temporarily unavailable", "We can't load this right now", "Please try again in a moment."),
+    500: ("Something went wrong", "Something went wrong", "Please try again later."),
+}
+
+
+def _share_status_page(status: int) -> HTMLResponse:
+    title, heading, message = _SHARE_STATUS_TEXT[status]
+    html = (_SHARE_STATUS_HTML.replace("__TITLE__", title)
+            .replace("__HEADING__", heading).replace("__MESSAGE__", message))
+    headers = dict(_SHARE_PAGE_HEADERS)
+    if status == 503:
+        headers["Retry-After"] = str(RETRY_AFTER_SECONDS)
+    return HTMLResponse(content=html, status_code=status, headers=headers)
+
+
+def _share_not_found_page() -> HTMLResponse:
+    return _share_status_page(404)
+
+
+# ======================== TEAM JOIN LINK (v2 M7) ========================
+# https://<backend>/join/<CODE>: with the app installed, iOS opens it through the
+# Universal Link (AASA above). Otherwise this page shows the code to type in the
+# app and an App Store link. It never looks the code up: the page is the same
+# for valid and unknown codes, so it can't be used to probe codes. Only the
+# normalized code (fixed alphabet) is put in the HTML.
+
+_DEFAULT_APP_STORE_ID = "6758354350"
+
+_JOIN_PAGE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex">
+    <title>Join a team • GreenHabit</title>
+    <meta property="og:title" content="Join my team on GreenHabit">
+    __SMART_BANNER__
+    <style>
+        body { margin: 0; padding: 40px 20px; min-height: 100vh; box-sizing: border-box; display: flex;
+               flex-direction: column; align-items: center; justify-content: center; text-align: center;
+               background: #0b1c2d; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+        main { width: 100%; max-width: 400px; }
+        p { color: rgba(255,255,255,0.65); line-height: 1.5; }
+        .code { font: 600 34px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 4px;
+                background: rgba(255,255,255,0.08); border-radius: 16px; padding: 18px 12px; margin: 24px 0;
+                user-select: all; -webkit-user-select: all; }
+        .btn { display: block; padding: 16px; border-radius: 16px; font-size: 17px; font-weight: 600;
+               text-decoration: none; margin-bottom: 14px; }
+        .primary { background: #00E676; color: #0b1c2d; }
+        .secondary { background: rgba(255,255,255,0.1); color: #fff; }
+    </style>
+</head>
+<body>
+<main>
+    <div style="font-size: 64px">🌿</div>
+    <h1>Join a team on GreenHabit</h1>
+    <p>Open GreenHabit, go to the Team tab and enter this code:</p>
+    <div class="code" aria-label="Join code __CODE_SPOKEN__">__CODE_DISPLAY__</div>
+    <a class="btn primary" href="greenhabit://join/__CODE__">Open in GreenHabit</a>
+    <a class="btn secondary" href="__APP_STORE_URL__">Download on the App Store</a>
+    <p>Don't have the app yet? Install it, sign in, then enter the code.</p>
+</main>
+</body>
+</html>
+"""
+
+
+def _join_page_html(code: str) -> str:
+    """The page for a normalized code (A–Z and 2–9 only, so nothing to escape)."""
+    from html import escape as _esc
+    app_store_id = os.getenv("APP_STORE_ID", "").strip() or _DEFAULT_APP_STORE_ID
+    if not app_store_id.isdigit():
+        app_store_id = _DEFAULT_APP_STORE_ID
+    store_url = f"https://apps.apple.com/app/id{app_store_id}"
+    universal = f"https://greenhabit-backend.onrender.com/join/{code}"
+    banner = f'<meta name="apple-itunes-app" content="app-id={app_store_id}, app-argument={_esc(universal, quote=True)}">'
+    return (_JOIN_PAGE_HTML
+            .replace("__SMART_BANNER__", banner)
+            .replace("__CODE_DISPLAY__", f"{code[:4]}-{code[4:]}")
+            .replace("__CODE_SPOKEN__", " ".join(code))
+            .replace("__CODE__", code)
+            .replace("__APP_STORE_URL__", store_url))
+
+
+@app.get("/join/{raw_code}", response_class=HTMLResponse)
+def team_join_landing_page(raw_code: str):
+    """Fallback page for a team join link opened outside the app."""
+    from team_system import normalize_join_code
+    code = normalize_join_code(raw_code)
+    if not code:
+        return _share_not_found_page()
+    headers = dict(_SHARE_PAGE_HEADERS)
+    headers["Cache-Control"] = "no-store"        # a code can be regenerated or disabled
+    return HTMLResponse(content=_join_page_html(code), headers=headers)

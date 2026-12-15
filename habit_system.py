@@ -19,7 +19,6 @@ Rules:
 """
 
 import calendar
-import math
 import re
 import uuid
 from datetime import date, datetime, timedelta
@@ -167,16 +166,6 @@ def inherited_reminder_offsets(habit: Optional[Dict], time_value: Optional[str])
     return list(habit.get("reminderOffsets") or [])
 
 
-def compute_points(co2_kg: float) -> int:
-    """Same formula as POST /tasks: min(100, ceil(co2Kg * 10))."""
-    return min(100, int(math.ceil(co2_kg * 10)))
-
-
-def format_impact(co2_kg: float) -> str:
-    """Same text the iOS client builds (EcoImpactCalculator.formatImpactString)."""
-    return f"Saves ~{co2_kg:.1f}kg CO₂"
-
-
 # ======================== RECURRENCE ========================
 
 def occurs_on(habit: Dict, day: date) -> bool:
@@ -263,9 +252,6 @@ def _task_fields_from_habit(habit: Dict) -> Dict:
         "title": habit.get("title", ""),
         "details": habit.get("details", ""),
         "category": habit.get("category", ""),
-        "points": habit.get("points", compute_points(habit.get("co2Kg", 0.0))),
-        "estimatedImpact": habit.get("estimatedImpact") or format_impact(habit.get("co2Kg", 0.0)),
-        "co2Kg": habit.get("co2Kg", 0.0),
         "time": habit.get("time"),
         "reminderOffsets": inherited_reminder_offsets(habit, habit.get("time")),
         "evidenceImagePath": None,
@@ -464,15 +450,15 @@ def list_habits(db, user_id: str) -> List[Dict]:
 def create_habit(db, user_id: str, data: Dict, tz_id: Optional[str]) -> Dict:
     """
     Create a habit. `data` holds already length/profanity/category-checked
-    title, details, category, co2Kg plus raw time/recurrence/reminderOffsets/
+    title, details, category, plus raw time/recurrence/reminderOffsets/
     startDate/endDate.
     """
     active_count = db.habits.count_documents({"userId": user_id, "active": True})
     if active_count >= MAX_ACTIVE_HABITS:
         raise HabitError(
             400,
-            f"You've reached the limit of {MAX_ACTIVE_HABITS} active habits. "
-            "Delete a habit to add a new one.",
+            f"You've reached the limit of {MAX_ACTIVE_HABITS} repeating tasks. "
+            "Delete one to add a new one.",
         )
 
     today = today_for(tz_id)
@@ -492,7 +478,6 @@ def create_habit(db, user_id: str, data: Dict, tz_id: Optional[str]) -> Dict:
             raise _invalid("endDate cannot be before startDate")
         end_str = end.isoformat()
 
-    co2_kg = float(data["co2Kg"])
     now = datetime.utcnow()
     habit = {
         "id": str(uuid.uuid4()),
@@ -500,9 +485,6 @@ def create_habit(db, user_id: str, data: Dict, tz_id: Optional[str]) -> Dict:
         "title": data["title"],
         "details": data.get("details") or "",
         "category": data["category"],
-        "co2Kg": co2_kg,
-        "points": compute_points(co2_kg),
-        "estimatedImpact": format_impact(co2_kg),
         "time": time_value,
         "recurrence": recurrence,
         "reminderOffsets": offsets,
@@ -547,11 +529,6 @@ def update_habit(db, user_id: str, habit_id: str, changes: Dict, tz_id: Optional
         if changes.get(field) is not None:
             update[field] = changes[field]
 
-    if changes.get("co2Kg") is not None:
-        co2_kg = float(changes["co2Kg"])
-        update["co2Kg"] = co2_kg
-        update["points"] = compute_points(co2_kg)
-        update["estimatedImpact"] = format_impact(co2_kg)
 
     time_value = habit.get("time")
     if "time" in changes:
