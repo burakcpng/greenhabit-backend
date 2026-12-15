@@ -117,3 +117,55 @@ def test_show_duplicates_prints_names_only_when_asked(capsys):
     assert "copy 2 (by age): displayName='Bobby'" in out and "-> delete" in out
     assert "Privatename" not in out, "orphans are never shown"
     assert db.user_profiles.count_documents({}) == 4
+
+
+# ======================== ONE PROFILE PER ACCOUNT (2.0 follow-up) ========================
+
+def test_the_unique_profile_index_is_built_on_a_clean_database_and_blocks_a_second_copy():
+    import pymongo.errors
+    import pytest
+    db = mongomock.MongoClient()["unique_ok"]
+    db.user_profiles.insert_one({"userId": "alice"})
+    assert social_system.ensure_profile_unique_index(db) is True
+    with pytest.raises(pymongo.errors.DuplicateKeyError):
+        db.user_profiles.insert_one({"userId": "alice"})
+
+
+def test_with_duplicates_the_index_is_skipped_and_logged_and_startup_goes_on(capsys):
+    db = world()                                   # bob has two copies
+    assert social_system.ensure_profile_unique_index(db) is False
+    assert "cleanup_orphan_profiles.py" in capsys.readouterr().out
+    social_system.ensure_social_indexes(db)        # the other indexes are still created
+    assert any(i.get("unique") for i in db.follows.index_information().values())
+
+
+def test_get_user_profile_creates_one_profile_even_when_called_twice():
+    import rewards_system
+    db = mongomock.MongoClient()["create_once"]
+    social_system.ensure_profile_unique_index(db)
+    first = rewards_system.get_user_profile(db, "new-user")
+    second = rewards_system.get_user_profile(db, "new-user")
+    assert db.user_profiles.count_documents({"userId": "new-user"}) == 1
+    assert first["userId"] == second["userId"] == "new-user"
+
+
+def test_get_user_profile_survives_losing_the_creation_race(monkeypatch):
+    """Another request inserts the profile between our read and our write."""
+    import pymongo.errors
+    import rewards_system
+    db = mongomock.MongoClient()["race"]
+    social_system.ensure_profile_unique_index(db)
+    collection_type = type(db.user_profiles)
+    real_update_one = collection_type.update_one
+
+    def racing_update_one(self, filter, update, *args, **kwargs):
+        if self.name == "user_profiles" and kwargs.get("upsert"):
+            self.insert_one({"userId": filter["userId"], "displayName": "Created by the other request"})
+            raise pymongo.errors.DuplicateKeyError("E11000 duplicate key")
+        return real_update_one(self, filter, update, *args, **kwargs)
+
+    monkeypatch.setattr(collection_type, "update_one", racing_update_one)
+    profile = rewards_system.get_user_profile(db, "racer")
+    monkeypatch.undo()
+    assert profile["displayName"] == "Created by the other request"
+    assert db.user_profiles.count_documents({"userId": "racer"}) == 1
