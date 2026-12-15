@@ -8,11 +8,15 @@ Removes profile leftovers that have no account behind them, and extra copies of 
    id this deletes its rows in the profile-side collections below.
    Team membership or a team it created is NOT handled here: if an orphan has any, the
    script stops (STOP line) and writes nothing.
-2. Duplicates: an account with more than one user_profiles document. The oldest one
-   (smallest _id) is kept: it's the one the server has been reading (find_one without a
-   sort returns it), so nothing visible changes. The others are deleted.
+2. Duplicates: an account with more than one user_profiles document. The copy kept is
+   the one `db.user_profiles.find_one({"userId": ...})` returns: the exact query every
+   server read and update uses (no sort, no userId index, so MongoDB's storage order
+   decides, which isn't necessarily the oldest _id). The app has been showing and
+   updating that copy, so nothing visible changes. The others are deleted.
 
 Prints counts and field names only: never names, emails or other profile values.
+--show-duplicates additionally prints, for your own terminal only, each copy's
+displayName, createdAt and updatedAt, and which copy is kept.
 Dry run by default; --confirm writes.
 
 Usage (from GREENHABİTBACK/):
@@ -71,7 +75,9 @@ def plan(db) -> Dict:
         docs = [db.user_profiles.find_one({"_id": i}) or {} for i in ids]
         keys = set().union(*(d.keys() for d in docs)) - {"_id"}
         differing = sorted(k for k in keys if len({repr(d.get(k)) for d in docs}) > 1)
-        diffs.append({"copies": len(ids), "extra_ids": ids[1:], "differing_fields": differing})
+        keep = db.user_profiles.find_one({"userId": uid}, {"_id": 1})["_id"]   # the server's query
+        diffs.append({"copies": len(ids), "keep_id": keep, "extra_ids": [i for i in ids if i != keep],
+                      "differing_fields": differing, "docs": docs})
     return {"accounts": len(accounts), "profiles": sum(len(v) for v in by_user.values()),
             "orphans": orphans, "orphan_rows": rows, "duplicates": diffs, "stops": stops}
 
@@ -85,9 +91,22 @@ def describe(p: Dict) -> List[str]:
     lines.append(f"Accounts with more than one profile: {len(p['duplicates'])}")
     for i, d in enumerate(p["duplicates"], 1):
         fields = ", ".join(d["differing_fields"]) or "none (identical copies)"
-        lines.append(f"  #{i}: {d['copies']} copies; keep the oldest, delete {len(d['extra_ids'])}. "
-                     f"Fields that differ: {fields}")
+        position = [doc.get("_id") for doc in d["docs"]].index(d["keep_id"]) + 1
+        lines.append(f"  #{i}: {d['copies']} copies; keep copy {position} of {d['copies']} by age "
+                     f"(the one the server reads), delete {len(d['extra_ids'])}. Fields that differ: {fields}")
     lines.extend(p["stops"])
+    return lines
+
+
+def show_duplicates(p: Dict) -> List[str]:
+    """Profile values, for the operator's own terminal only (--show-duplicates)."""
+    lines = []
+    for i, d in enumerate(p["duplicates"], 1):
+        lines.append(f"  #{i}:")
+        for n, doc in enumerate(d["docs"], 1):
+            mark = "KEEP (the server reads this one)" if doc.get("_id") == d["keep_id"] else "delete"
+            lines.append(f"    copy {n} (by age): displayName={doc.get('displayName')!r} "
+                         f"createdAt={doc.get('createdAt')} updatedAt={doc.get('updatedAt')}  -> {mark}")
     return lines
 
 
@@ -107,6 +126,8 @@ def apply(db, p: Dict) -> Dict:
 def main(argv=None, db=None) -> int:
     parser = argparse.ArgumentParser(description="Remove orphan and duplicate user profiles.")
     parser.add_argument("--confirm", action="store_true", help="write (default: dry run)")
+    parser.add_argument("--show-duplicates", action="store_true",
+                        help="also print each duplicate copy's displayName and dates (your terminal only)")
     args = parser.parse_args(argv)
     if db is None:
         url = os.getenv("MONGO_URL")
@@ -120,6 +141,9 @@ def main(argv=None, db=None) -> int:
     p = plan(db)
     for line in describe(p):
         print(line)
+    if args.show_duplicates:
+        for line in show_duplicates(p):
+            print(line)
     if p["stops"]:
         print("Nothing was written.")
         return 1

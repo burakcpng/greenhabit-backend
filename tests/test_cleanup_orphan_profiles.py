@@ -41,7 +41,8 @@ def test_dry_run_writes_nothing_and_prints_no_profile_values(capsys):
     assert "Orphan profiles (no account): 1" in out
     assert "1 user_profiles, 1 user_privacy, 1 follows, 1 user_blocks" in out
     assert "Accounts with more than one profile: 1" in out
-    assert "#1: 2 copies; keep the oldest, delete 1. Fields that differ: bio, displayName" in out
+    assert "#1: 2 copies; keep copy 1 of 2 by age (the one the server reads), delete 1. " \
+           "Fields that differ: bio, displayName" in out
     for secret in ("Secretname", "Privatename", "Bobby", "ghost", "alice", "bob"):
         assert secret not in out, secret
     assert "Dry run only" in out
@@ -56,7 +57,7 @@ def test_confirm_removes_orphans_and_extra_copies_and_keeps_the_rest(capsys):
     assert db.user_blocks.count_documents({}) == 0
     assert list(db.follows.find({}, {"_id": 0})) == [{"followerId": "alice", "followedId": "bob"}]
     bobs = list(db.user_profiles.find({"userId": "bob"}))
-    assert len(bobs) == 1 and bobs[0]["displayName"] == "Bob", "the oldest copy is kept"
+    assert len(bobs) == 1 and bobs[0]["displayName"] == "Bob", "the copy the server reads is kept"
     assert db.user_profiles.count_documents({"userId": "alice"}) == 1
     assert db.user_privacy.count_documents({"userId": "alice"}) == 1
     # A second run finds nothing.
@@ -86,3 +87,33 @@ def test_account_deletion_removes_every_copy_of_the_profile():
     db = world()
     social_system.handle_user_deletion_social(db, "bob")
     assert db.user_profiles.count_documents({"userId": "bob"}) == 0
+
+
+def test_keeps_the_copy_the_server_query_returns_even_when_it_is_not_the_oldest(capsys, monkeypatch):
+    db = world()
+    newer = db.user_profiles.find_one({"userId": "bob", "displayName": "Bobby"})["_id"]
+    real_find_one = type(db.user_profiles).find_one
+
+    def storage_order(self, filter=None, *args, **kwargs):
+        # Simulate MongoDB returning the newer copy first for the server's query.
+        if self.name == "user_profiles" and filter == {"userId": "bob"}:
+            return real_find_one(self, {"_id": newer}, *args, **kwargs)
+        return real_find_one(self, filter, *args, **kwargs)
+
+    monkeypatch.setattr(type(db.user_profiles), "find_one", storage_order)
+    assert cleanup.main([], db=db) == 0
+    assert "keep copy 2 of 2 by age" in capsys.readouterr().out
+    assert cleanup.main(["--confirm"], db=db) == 0
+    monkeypatch.undo()
+    bobs = list(db.user_profiles.find({"userId": "bob"}))
+    assert [b["displayName"] for b in bobs] == ["Bobby"]
+
+
+def test_show_duplicates_prints_names_only_when_asked(capsys):
+    db = world()
+    cleanup.main(["--show-duplicates"], db=db)
+    out = capsys.readouterr().out
+    assert "copy 1 (by age): displayName='Bob'" in out and "-> KEEP (the server reads this one)" in out
+    assert "copy 2 (by age): displayName='Bobby'" in out and "-> delete" in out
+    assert "Privatename" not in out, "orphans are never shown"
+    assert db.user_profiles.count_documents({}) == 4
