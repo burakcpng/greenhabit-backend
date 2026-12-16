@@ -1396,6 +1396,8 @@ def startup_event():
             from team_system import ensure_alumni_indexes
             team_feed.ensure_indexes(db)
             ensure_alumni_indexes(db)
+            import friend_challenges
+            friend_challenges.ensure_indexes(db)
         except Exception as challenge_idx_err:
             print(f"❌ Challenge index creation failed: {challenge_idx_err}")
 
@@ -1644,6 +1646,8 @@ def _perform_full_deletion(user_id: str):
         import notification_prefs
         challenge_sharing.delete_user(db, user_id)
         notification_prefs.delete_user(db, user_id)
+        import friend_challenges                 # 2.1: open ones end, completed ones show "Deleted user"
+        friend_challenges.delete_user(db, user_id)
         shared_result = db.shared_tasks.delete_many({"creatorId": user_id})
         print(f"  11. Deleted {shared_result.deleted_count} old shared-task links")
         

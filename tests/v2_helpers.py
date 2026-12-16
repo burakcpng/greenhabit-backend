@@ -45,6 +45,8 @@ def new_db():
         team_feed.ensure_indexes(database)
         import team_system
         team_system.ensure_alumni_indexes(database)
+        import friend_challenges
+        friend_challenges.ensure_indexes(database)
     except ImportError:
         pass
     return database
