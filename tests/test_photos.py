@@ -206,6 +206,21 @@ def test_too_large_upload_is_413(w, store):
     assert response.status_code == 413 and response.json()["code"] == "too_large"
 
 
+def test_an_oversized_body_is_refused_before_it_is_parsed(w, store, monkeypatch):
+    def never(*args, **kwargs):
+        raise AssertionError("the body must not be processed")
+
+    monkeypatch.setattr(photos, "prepare", never)
+    response = upload(w, data=b"\xff\xd8\xff" + b"0" * (3 * 1024 * 1024))
+    assert response.status_code == 413 and response.json()["code"] == "too_large"
+
+
+def test_upload_needs_the_photo_field(w, store):
+    response = call(w, "ana", "post", "/photos", files={"picture": ("p.jpg", jpeg(), "image/jpeg")})
+    assert response.status_code == 422
+    assert call(w, "ana", "post", "/photos", data={"photo": "text"}).status_code == 422
+
+
 def test_daily_upload_limit(w, store, monkeypatch):
     monkeypatch.setattr(photos, "DAILY_UPLOADS", 2)
     assert upload(w).status_code == 201 and upload(w).status_code == 201

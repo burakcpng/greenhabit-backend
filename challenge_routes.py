@@ -2,13 +2,15 @@
 HTTP routes for challenges (v2). Kept out of server.py, which is already large.
 
 Every route is a plain `def`: FastAPI runs it in its threadpool, so the
-blocking pymongo calls never block the event loop.
+blocking pymongo calls never block the event loop. One exception: the photo
+upload is async to check Content-Length before reading the body; its work
+runs in the threadpool.
 """
 
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StrictInt
 
 import challenge_system as cs
@@ -1013,18 +1015,41 @@ def mute_team(team_id: str, payload: MutePayload, user_id: str = Depends(get_cur
 PHOTO_REPORT_REASONS = ("harassment", "spam", "inappropriate_content", "other")
 
 
+PHOTO_FORM_OVERHEAD = 16 * 1024          # multipart headers and boundaries around the JPEG
+
+
 @router.post("/photos", status_code=201)
-def upload_photo(photo: UploadFile = File(...), user_id: str = Depends(get_current_user)):
+async def upload_photo(request: Request, user_id: str = Depends(get_current_user)):
     """
     multipart field "photo": a JPEG of at most 2 MB. Stored resized (longest side
     1280 px) without any metadata (no location). Answer {photoId, width, height};
     send photoId with "We did it" within 24 hours or the photo is deleted.
+
+    async only to refuse an oversized body from its Content-Length before it is
+    read (a File(...) parameter would receive all of it first); the work runs
+    in the threadpool like the plain-def routes.
     """
     import photos
+    from starlette.concurrency import run_in_threadpool
     check_rate_limit(user_id, "photo_upload")
-    raw = photo.file.read(photos.MAX_UPLOAD_BYTES + 1)
     try:
-        return photos.upload(_db(), user_id, raw)
+        length = int(request.headers.get("content-length", ""))
+    except ValueError:
+        raise HTTPException(status_code=411, detail="Content-Length is required")
+    if length > photos.MAX_UPLOAD_BYTES + PHOTO_FORM_OVERHEAD:
+        exc = HTTPException(status_code=413, detail="The photo is larger than 2 MB")
+        exc.error_code = "too_large"
+        raise exc
+    form = await request.form(max_files=1, max_fields=1)
+    try:
+        upload = form.get("photo")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(status_code=422, detail='The multipart field "photo" is required')
+        raw = await upload.read(photos.MAX_UPLOAD_BYTES + 1)
+    finally:
+        await form.close()
+    try:
+        return await run_in_threadpool(photos.upload, _db(), user_id, raw)
     except cs.ChallengeError as e:
         raise _http(e)
 
