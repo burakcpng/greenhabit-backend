@@ -248,10 +248,7 @@ def complete_my_challenge(
     One-time, self-declared completion. Points (0 for your own challenge) go to
     the ledger; the day counts for the activity streak; badges are checked.
     """
-    import points_ledger
     from habit_system import resolve_tz
-    import badge_system
-    from streak_system import InvalidCompletionError, record_completion, safe_streak_fallback
 
     check_rate_limit(user_id, "challenge_complete")
     payload = payload or CompleteChallengePayload()
@@ -264,20 +261,35 @@ def complete_my_challenge(
     except cs.ChallengeError as e:
         raise _http(e)
 
+    return _jsonable(_completion_answer(db, background, user_id, instance, entry, tz_id))
+
+
+def _completion_effects(db, background: BackgroundTasks, user_id: str, instance, tz_id: Optional[str]):
+    """After a completion: the streak day, the team feed (+ push), badges. Returns (streak_info, new_badges)."""
+    import badge_system
+    import team_feed
+    from streak_system import InvalidCompletionError, record_completion, safe_streak_fallback
+
     try:
         streak_info = record_completion(db, user_id, instance["completionLocalDate"], tz_id or "UTC",
                                         source="challenge")
     except InvalidCompletionError as e:
         print(f"⚠️ Streak validation warning (non-blocking): {e}")
         streak_info = safe_streak_fallback(db, user_id)
-
-    import team_feed
     item = team_feed.on_completion(db, user_id, instance)
     if item:
         background.add_task(team_feed.completion_push(db, item["teamId"], user_id, instance.get("title", "")))
-    new_badges = badge_system.check(db, user_id)
+    return streak_info, badge_system.check(db, user_id)
+
+
+def _completion_answer(db, background: BackgroundTasks, user_id: str, instance, entry, tz_id: Optional[str]):
+    """The answer of a completion (solo complete, friend confirm): points, level, streak, badges."""
+    import badge_system
+    import points_ledger
+
+    streak_info, new_badges = _completion_effects(db, background, user_id, instance, tz_id)
     total = points_ledger.total_points(db, user_id)
-    return _jsonable({
+    return {
         "instance": cs.public_instance(db, instance),
         "pointsAwarded": entry["amount"],
         "totalPoints": total,
@@ -285,7 +297,7 @@ def complete_my_challenge(
         "streakInfo": streak_info,
         "streakMilestone": badge_system.streak_milestone(streak_info),
         "newBadges": new_badges,
-    })
+    }
 
 
 @router.delete("/me/challenges/{instance_id}")
@@ -692,6 +704,204 @@ def dismiss_shared_challenge(share_id: str, user_id: str = Depends(get_current_u
     except cs.ChallengeError as e:
         raise _http(e)
     return {"success": True}
+
+
+# ======================== FRIEND CHALLENGES (2.1) ========================
+
+def _fc_answer(db, doc, user_id: str):
+    import friend_challenges as fc
+    return fc.public(db, doc, user_id)
+
+
+def _fc_push(db, background: BackgroundTasks, target: Optional[str], kind: str, title: str, body: str, doc):
+    """One "Friend challenges" push (the friendChallenges switch decides)."""
+    import notification_prefs as prefs
+    if target:
+        background.add_task(prefs.push_many(db, [target], "friendChallenges", title, body,
+                                            {"type": kind, "friendChallengeId": doc["id"]}))
+
+
+def _name(db, user_id: str) -> str:
+    from challenge_sharing import _display_name
+    return _display_name(db, user_id)
+
+
+@router.get("/me/friend-partners")
+def get_friend_partners(challengeId: Optional[str] = Query(None, max_length=64),
+                        user_id: str = Depends(get_current_user)):
+    """Who I can invite (friends + teammates); with challengeId, whether each can be invited now and why not."""
+    import friend_challenges as fc
+    try:
+        return _jsonable(fc.partners_for(_db(), user_id, challengeId))
+    except cs.ChallengeError as e:
+        raise _http(e)
+
+
+class FriendInvitePayload(BaseModel):
+    challengeId: str = Field(..., max_length=64)
+    partnerId: str = Field(..., max_length=128)
+    message: Optional[str] = Field(None, max_length=500)    # the 140 limit is checked with a clear message
+
+
+@router.post("/friend-challenges", status_code=201)
+def invite_to_friend_challenge(payload: FriendInvitePayload, background: BackgroundTasks,
+                               user_id: str = Depends(get_current_user)):
+    import friend_challenges as fc
+    check_rate_limit(user_id, "friend_invite")
+    db = _db()
+    try:
+        doc = fc.invite(db, user_id, payload.challengeId, payload.partnerId, payload.message)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    _fc_push(db, background, doc["inviteeId"], "friend_challenge_invite",
+             f"{_name(db, user_id)} invited you to a friend challenge", doc.get("title", ""), doc)
+    return _jsonable({"friendChallenge": _fc_answer(db, doc, user_id)})
+
+
+@router.get("/me/friend-challenges")
+def get_my_friend_challenges(status: str = Query("open"), user_id: str = Depends(get_current_user)):
+    """{"items": [...], "counts": {"invites", "toConfirm", "unseenCompleted"}}; status open|completed|all."""
+    import friend_challenges as fc
+    try:
+        return _jsonable(fc.list_for(_db(), user_id, status))
+    except cs.ChallengeError as e:
+        raise _http(e)
+
+
+@router.post("/friend-challenges/{fc_id}/accept")
+def accept_friend_challenge(fc_id: str, background: BackgroundTasks, user_id: str = Depends(get_current_user)):
+    import friend_challenges as fc
+    check_rate_limit(user_id, "friend_challenge_action")
+    db = _db()
+    try:
+        before = db.friend_challenges.find_one({"id": fc_id}, {"status": 1}) or {}
+        doc = fc.accept(db, user_id, fc_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    if before.get("status") == fc.INVITED:
+        _fc_push(db, background, doc["inviterId"], "friend_challenge_accepted",
+                 f"{_name(db, user_id)} accepted your friend challenge", doc.get("title", ""), doc)
+    instance = db.user_challenges.find_one({"id": (doc.get("instanceIds") or {}).get(user_id)})
+    return _jsonable({"friendChallenge": _fc_answer(db, doc, user_id),
+                      "instance": cs.public_instance(db, instance) if instance else None})
+
+
+@router.post("/friend-challenges/{fc_id}/decline")
+def decline_friend_challenge(fc_id: str, user_id: str = Depends(get_current_user)):
+    import friend_challenges as fc
+    check_rate_limit(user_id, "friend_challenge_action")
+    db = _db()
+    try:
+        doc = fc.decline(db, user_id, fc_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"friendChallenge": _fc_answer(db, doc, user_id)})
+
+
+@router.post("/friend-challenges/{fc_id}/cancel")
+def cancel_friend_challenge(fc_id: str, user_id: str = Depends(get_current_user)):
+    import friend_challenges as fc
+    check_rate_limit(user_id, "friend_challenge_action")
+    db = _db()
+    try:
+        doc = fc.cancel(db, user_id, fc_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"friendChallenge": _fc_answer(db, doc, user_id)})
+
+
+class FriendCompletePayload(BaseModel):
+    photoId: Optional[str] = Field(None, max_length=64)
+    completionLocalDate: Optional[str] = None
+    timezoneIdentifier: Optional[str] = None
+
+
+class FriendConfirmPayload(BaseModel):
+    timezoneIdentifier: Optional[str] = None
+
+
+def _confirmed_answer(db, background: BackgroundTasks, user_id: str, doc, result, tz_id: Optional[str]):
+    """The confirmer's celebration answer; the completer gets the streak, feed, badges and a push."""
+    from habit_system import resolve_tz
+    completer = result["completerId"]
+    theirs, _ = result["theirs"]
+    if theirs and completer:
+        _completion_effects(db, background, completer, theirs,
+                            resolve_tz((doc.get("completion") or {}).get("timezoneIdentifier")))
+        points = int(theirs.get("pointsAwarded") or 0)
+        _fc_push(db, background, completer, "friend_challenge_confirmed",
+                 f"{_name(db, user_id)} confirmed {doc.get('title', '')} 🎉",
+                 f"You earned {points} points" if points else "Done together again", doc)
+    mine, entry = result["mine"]
+    answer = _completion_answer(db, background, user_id, mine, entry, tz_id) if mine else {}
+    return {**answer, "friendChallenge": _fc_answer(db, doc, user_id), "confirmed": True}
+
+
+@router.post("/friend-challenges/{fc_id}/complete")
+def complete_friend_challenge(fc_id: str, background: BackgroundTasks,
+                              payload: Optional[FriendCompletePayload] = Body(None),
+                              user_id: str = Depends(get_current_user)):
+    """
+    "We did it". Waits for the partner's confirmation; if the partner already
+    completed it, this is the confirmation and the answer is the confirm answer.
+    """
+    import friend_challenges as fc
+    from habit_system import resolve_tz
+    check_rate_limit(user_id, "challenge_complete")
+    payload = payload or FriendCompletePayload()
+    tz_id = resolve_tz(payload.timezoneIdentifier)
+    db = _db()
+    try:
+        doc, confirmation = fc.complete(db, user_id, fc_id, photo_id=payload.photoId,
+                                        completion_local_date=payload.completionLocalDate, tz_id=tz_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    if confirmation:
+        return _jsonable(_confirmed_answer(db, background, user_id, doc, confirmation, tz_id))
+    _fc_push(db, background, fc._partner_of(doc, user_id), "friend_challenge_confirm_request",
+             f"{_name(db, user_id)} completed {doc.get('title', '')}", "Confirm you did it together", doc)
+    return _jsonable({"friendChallenge": _fc_answer(db, doc, user_id), "confirmed": False})
+
+
+@router.post("/friend-challenges/{fc_id}/confirm")
+def confirm_friend_challenge(fc_id: str, background: BackgroundTasks,
+                             payload: Optional[FriendConfirmPayload] = Body(None),
+                             user_id: str = Depends(get_current_user)):
+    """Both instances complete; the answer is like /me/challenges/{id}/complete plus friendChallenge."""
+    import friend_challenges as fc
+    from habit_system import resolve_tz
+    check_rate_limit(user_id, "challenge_complete")
+    tz_id = resolve_tz((payload or FriendConfirmPayload()).timezoneIdentifier)
+    db = _db()
+    try:
+        doc, result = fc.confirm(db, user_id, fc_id, tz_id=tz_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable(_confirmed_answer(db, background, user_id, doc, result, tz_id))
+
+
+@router.post("/friend-challenges/{fc_id}/reject-completion")
+def reject_friend_completion(fc_id: str, user_id: str = Depends(get_current_user)):
+    """"Not yet": back to accepted, either partner can tap Complete again."""
+    import friend_challenges as fc
+    check_rate_limit(user_id, "friend_challenge_action")
+    db = _db()
+    try:
+        doc = fc.reject_completion(db, user_id, fc_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return _jsonable({"friendChallenge": _fc_answer(db, doc, user_id)})
+
+
+@router.post("/friend-challenges/{fc_id}/seen")
+def mark_friend_challenge_seen(fc_id: str, user_id: str = Depends(get_current_user)):
+    """The completer saw the one-time celebration."""
+    import friend_challenges as fc
+    try:
+        fc.mark_seen(_db(), user_id, fc_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return {"ok": True}
 
 
 # ======================== NOTIFICATION SWITCHES (server side) ========================
