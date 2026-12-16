@@ -119,6 +119,10 @@ def block_user(db, blocker_id: str, blocked_id: str) -> Dict:
     import challenge_sharing
     challenge_sharing.dismiss_between(db, blocker_id, blocked_id)
 
+    # 2.1: open friend challenges between the two are cancelled (completed ones stay)
+    import friend_challenges
+    friend_challenges.cancel_between(db, blocker_id, blocked_id)
+
     return {"success": True, "message": "User blocked successfully"}
 
 

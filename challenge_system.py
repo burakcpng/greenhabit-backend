@@ -843,6 +843,9 @@ def public_instance(db, instance: Dict, *, owner_view: bool = True,
             "completionLocalDate": instance.get("completionLocalDate"),
             "photoRef": instance.get("photoRef"),        # device-only, owner only
         })
+    if instance.get("friendChallengeId"):            # 2.1: "with X" / "again with X" / "Deleted user"
+        import friend_challenges
+        out["friendChallenge"] = friend_challenges.instance_friend(db, instance)
     # Instances are only ever returned to their owner: attribute as the owner sees it.
     (attribution or Attribution(db, instance.get("userId"))).instance(out)
     return out
@@ -947,6 +950,8 @@ def delete_instance(db, user_id: str, instance_id: str) -> None:
     instance = _owned_instance(db, user_id, instance_id)
     if instance["status"] != "active":
         raise ChallengeError(409, "Completed challenges stay in your history")
+    if instance.get("friendChallengeId"):
+        raise ChallengeError(409, "Cancel the friend challenge instead", code="friend_challenge")
     result = db.user_challenges.delete_one({"id": instance_id, "userId": user_id, "status": "active"})
     if result.deleted_count == 0:
         raise ChallengeError(409, "Completed challenges stay in your history")
@@ -1522,8 +1527,14 @@ def list_completed(db, user_id: str, *, owner_view: bool, cursor: Optional[str] 
         next_cursor = base64.urlsafe_b64encode(f"{last['completedAt'].isoformat()}|{last['id']}".encode()).decode()
     # Who made each challenge, as the viewer (default: the owner) may see it.
     attribution = Attribution(db, viewer_id or user_id)
-    return {"challenges": [completed_entry(r, owner_view=owner_view, attribution=attribution) for r in rows],
-            "nextCursor": next_cursor}
+    entries = [completed_entry(r, owner_view=owner_view, attribution=attribution) for r in rows]
+    if owner_view:                                   # 2.1: who I did a friend challenge with (owner only)
+        import friend_challenges
+        people = friend_challenges._People(db, user_id)
+        for entry, row in zip(entries, rows):
+            if row.get("friendChallengeId"):
+                entry["friendChallenge"] = friend_challenges.instance_friend(db, row, people)
+    return {"challenges": entries, "nextCursor": next_cursor}
 
 
 def calendar_challenge_counts(db, user_id: str, year: int, month: int) -> List[Dict]:
