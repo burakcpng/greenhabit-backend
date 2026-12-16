@@ -50,6 +50,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 import challenge_system as cs
+import photos
 from challenge_system import ChallengeError
 
 INVITED = "invited"
@@ -149,6 +150,7 @@ def _end(db, doc: Dict, status: str, now: datetime, *, reason: Optional[str] = N
     moved = _move(db, doc, OPEN, fields, end_live=True)
     if moved:
         _drop_active_instances(db, moved)
+        photos.detach(db, (moved.get("completion") or {}).get("photoId"), now)
     return moved
 
 
@@ -259,6 +261,8 @@ def settle(db, docs: List[Dict], now: Optional[datetime] = None) -> List[Dict]:
         elif status == PENDING and ((doc.get("completion") or {}).get("confirmExpiresAt") or moment) <= moment:
             current = _move(db, doc, (PENDING,), {"status": ACCEPTED, "completion": None},
                             extra={"completion.confirmExpiresAt": {"$lte": moment}})
+            if current:
+                photos.detach(db, (doc.get("completion") or {}).get("photoId"), moment)
         elif status in (ACCEPTED, PENDING):
             _ensure_instances(db, doc, moment)
         elif status == COMPLETED and doc["id"] in unfinished:
@@ -436,15 +440,6 @@ def cancel(db, user_id: str, fc_id: str, now: Optional[datetime] = None) -> Dict
     return moved
 
 
-def _photo_id(db, user_id: str, photo_id) -> Optional[str]:
-    """PR 5 uploads photos; until then any photoId is unknown (422)."""
-    if photo_id is None:
-        return None
-    if not isinstance(photo_id, str) or not db.photos.find_one({"id": photo_id, "ownerId": user_id}, {"_id": 1}):
-        raise ChallengeError(422, "Photo not found")
-    return photo_id
-
-
 def complete(db, user_id: str, fc_id: str, *, photo_id=None, completion_local_date: Optional[str] = None,
              tz_id: Optional[str] = None, now: Optional[datetime] = None) -> Tuple[Dict, Optional[Dict]]:
     """
@@ -465,7 +460,7 @@ def complete(db, user_id: str, fc_id: str, *, photo_id=None, completion_local_da
             if completion_local_date is not None else today_for(tz_id).isoformat()
     except HabitError as e:
         raise ChallengeError(e.status_code, e.detail)
-    photo = _photo_id(db, user_id, photo_id)
+    photo = photos.attachable(db, user_id, photo_id, fc_id)
     completion = {"byUserId": user_id, "at": moment, "localDate": local_date, "timezoneIdentifier": tz_id,
                   "photoId": photo, "confirmExpiresAt": moment + CONFIRM_TTL}
     moved = _move(db, doc, (ACCEPTED,), {"status": PENDING, "completion": completion})
@@ -473,7 +468,7 @@ def complete(db, user_id: str, fc_id: str, *, photo_id=None, completion_local_da
         return complete(db, user_id, fc_id, photo_id=photo_id, completion_local_date=completion_local_date,
                         tz_id=tz_id, now=moment)
     if photo:
-        db.photos.update_one({"id": photo}, {"$set": {"friendChallengeId": fc_id}})
+        photos.attach(db, user_id, photo, fc_id)
     return moved, None
 
 
@@ -514,6 +509,7 @@ def reject_completion(db, user_id: str, fc_id: str, now: Optional[datetime] = No
                   extra={"completion.byUserId": by})
     if not moved:
         raise _wrong_state(db.friend_challenges.find_one({"id": fc_id}), "reject the completion")
+    photos.detach(db, (doc.get("completion") or {}).get("photoId"), moment)
     return moved
 
 
@@ -601,6 +597,7 @@ def public(db, doc: Dict, viewer_id: str, people: Optional[_People] = None,
     completion = doc.get("completion")
     instance_id = (doc.get("instanceIds") or {}).get(viewer_id)
     status = doc["status"]
+    partner = people.partner(_partner_of(doc, viewer_id))
     expires = doc.get("inviteExpiresAt") if status == INVITED else \
         (completion or {}).get("confirmExpiresAt") if status == PENDING else None
     return {
@@ -610,7 +607,7 @@ def public(db, doc: Dict, viewer_id: str, people: Optional[_People] = None,
                       "category": doc.get("category"), "points": int(doc.get("points") or 0)},
         "status": status,
         "role": "inviter" if doc.get("inviterId") == viewer_id else "invitee",
-        "partner": people.partner(_partner_of(doc, viewer_id)),
+        "partner": partner,
         "message": doc.get("message") or "",
         "invitedAt": doc.get("invitedAt"),
         "expiresAt": expires,
@@ -619,7 +616,7 @@ def public(db, doc: Dict, viewer_id: str, people: Optional[_People] = None,
             "byMe": completion.get("byUserId") == viewer_id,
             "at": completion.get("at"),
             "localDate": completion.get("localDate"),
-            "photo": {"id": completion["photoId"], "url": None} if completion.get("photoId") else None,
+            "photo": photos.public_photo(db, viewer_id, completion.get("photoId"), doc["id"], partner["unavailable"]),
             "confirmExpiresAt": completion.get("confirmExpiresAt"),
         },
         "confirmedAt": doc.get("confirmedAt"),

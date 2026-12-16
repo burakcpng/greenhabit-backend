@@ -14,6 +14,11 @@ pydantic>=2.6.4
 pydantic-settings>=2.2.0
 python-dotenv>=1.0.1
 
+# ======================== PHOTOS (2.1) ========================
+# Cloudflare R2 (S3 API, EU endpoint) and re-encoding uploads without metadata
+boto3>=1.35.0
+Pillow>=10.3.0
+
 # ======================== UTILITIES ========================
 requests>=2.31.0
 # Google Sign-In (Android): verifies Google ID tokens at /auth/google-login

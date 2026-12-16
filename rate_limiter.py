@@ -41,6 +41,8 @@ RATE_LIMITS = {
     "report": {"requests": 5, "window_seconds": 3600},             # 5 reports/hour
     "friend_invite": {"requests": 30, "window_seconds": 3600},     # 2.1 friend challenge invitations/hour (20/day enforced separately)
     "friend_challenge_action": {"requests": 120, "window_seconds": 3600},  # accept/decline/cancel/complete/confirm/hour
+    "photo_upload": {"requests": 20, "window_seconds": 3600},      # 2.1 photo uploads/hour (30/day enforced separately)
+    "photo_view": {"requests": 300, "window_seconds": 3600},       # signed photo links/hour
 }
 
 # Toggle cooldown: minimum seconds between toggling the same task

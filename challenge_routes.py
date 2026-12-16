@@ -8,7 +8,7 @@ blocking pymongo calls never block the event loop.
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, StrictInt
 
 import challenge_system as cs
@@ -1005,6 +1005,66 @@ def mute_team(team_id: str, payload: MutePayload, user_id: str = Depends(get_cur
     if not db.team_members.find_one({"teamId": team_id, "userId": user_id}, {"_id": 1}):
         raise HTTPException(status_code=404, detail="Team not found")
     return {"muted": prefs.set_muted(db, user_id, team_id, payload.muted)}
+
+
+# ======================== PHOTOS (2.1) ========================
+# Friend challenge photos in Cloudflare R2 (EU). Off (503 photos_off) without the R2_* variables.
+
+PHOTO_REPORT_REASONS = ("harassment", "spam", "inappropriate_content", "other")
+
+
+@router.post("/photos", status_code=201)
+def upload_photo(photo: UploadFile = File(...), user_id: str = Depends(get_current_user)):
+    """
+    multipart field "photo": a JPEG of at most 2 MB. Stored resized (longest side
+    1280 px) without any metadata (no location). Answer {photoId, width, height};
+    send photoId with "We did it" within 24 hours or the photo is deleted.
+    """
+    import photos
+    check_rate_limit(user_id, "photo_upload")
+    raw = photo.file.read(photos.MAX_UPLOAD_BYTES + 1)
+    try:
+        return photos.upload(_db(), user_id, raw)
+    except cs.ChallengeError as e:
+        raise _http(e)
+
+
+@router.get("/photos/{photo_id}")
+def get_photo(photo_id: str, user_id: str = Depends(get_current_user)):
+    """{url, expiresAt}: a signed link valid for 10 minutes. The owner and the partner only (404 otherwise)."""
+    import photos
+    check_rate_limit(user_id, "photo_view")
+    try:
+        return _jsonable(photos.view(_db(), user_id, photo_id))
+    except cs.ChallengeError as e:
+        raise _http(e)
+
+
+class PhotoReportPayload(BaseModel):
+    reason: str = Field(..., description="harassment, spam, inappropriate_content, other")
+
+
+@router.post("/photos/{photo_id}/report")
+def report_photo(photo_id: str, payload: PhotoReportPayload, background: BackgroundTasks,
+                 user_id: str = Depends(get_current_user)):
+    """
+    The partner reports a photo: moderators get it on Telegram (24-hour link,
+    Remove photo, Ban User) and the reporter stops seeing it. Reporting the
+    same photo again is harmless and sends nothing new.
+    """
+    import photos
+    if payload.reason not in PHOTO_REPORT_REASONS:
+        raise HTTPException(status_code=422, detail=f"reason must be one of {list(PHOTO_REPORT_REASONS)}")
+    check_rate_limit(user_id, "report")
+    try:
+        result = photos.report(_db(), user_id, photo_id, payload.reason)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    if result["new"]:
+        from telegram_notifications import send_photo_report_notification
+        background.add_task(send_photo_report_notification, result["reportId"], user_id, result["ownerId"],
+                            photo_id, payload.reason, result["moderationUrl"])
+    return {"ok": True, "reportId": result["reportId"]}
 
 
 # ======================== WEEKLY TEAM SUMMARY (scheduled caller) ========================

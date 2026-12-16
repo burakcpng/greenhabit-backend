@@ -185,6 +185,39 @@ _Apple Guideline 1.2 Uyumluluğu_"""
     return await send_message_with_buttons(message, buttons)
 
 
+async def send_photo_report_notification(
+    report_id: str,
+    reporter_id: str,
+    owner_id: str,
+    photo_id: str,
+    reason: str,
+    moderation_url: Optional[str] = None,
+) -> dict:
+    """
+    2.1: a friend challenge photo was reported. The photo is private (only the
+    two partners can open it), so the message carries a signed link valid for
+    24 hours, plus Remove photo and Ban User buttons. `reason` is one of a
+    fixed list (checked by the route), so it can't break the Markdown.
+    """
+    timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    message = f"""📷 *PHOTO REPORT* 📷
+
+• Reporter: `{reporter_id}`
+• Photo owner: `{owner_id}`
+• Photo ID: `{photo_id}`
+• Reason: `{reason}`
+• Time: `{timestamp}`
+📎 Report ID: `{report_id}`
+
+⚠️ *Review within 24 hours.* The link below expires in 24 hours."""
+    first_row = [{"text": "🖼 View photo", "url": moderation_url}] if moderation_url else []
+    buttons = [
+        first_row + [{"text": "🗑 Remove photo", "callback_data": f"rmphoto_{photo_id}"}],
+        [{"text": "🚫 Ban User", "callback_data": f"ban_{owner_id}"}],
+    ]
+    return await send_message_with_buttons(message, buttons)
+
+
 async def edit_message_text(
     chat_id: str,
     message_id: int,

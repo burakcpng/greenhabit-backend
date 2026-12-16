@@ -548,5 +548,5 @@ def test_photo_ids_are_checked(w):
     w["db"].photos.insert_one({"id": "p1", "ownerId": w["ana"]})
     assert act(w, "ben", fc_id, "complete", json={"photoId": "p1"}).status_code == 422, "not ben's photo"
     response = act(w, "ana", fc_id, "complete", json={"photoId": "p1"})
-    assert response.json()["friendChallenge"]["completion"]["photo"] == {"id": "p1", "url": None}
+    assert response.json()["friendChallenge"]["completion"]["photo"] == {"id": "p1", "url": None, "expiresAt": None}
     assert w["db"].photos.find_one({"id": "p1"})["friendChallengeId"] == fc_id
