@@ -193,6 +193,42 @@ def test_upload_answers_503_when_photos_are_off(w):
     assert w["db"].photos.count_documents({}) == 0
 
 
+class FakeClientError(Exception):
+    """The shape of botocore's ClientError."""
+
+    def __init__(self, code, status, message):
+        super().__init__(message)
+        self.response = {"Error": {"Code": code, "Message": message},
+                         "ResponseMetadata": {"HTTPStatusCode": status}}
+
+
+def test_failure_names_r2s_error_code_but_never_the_message():
+    error = FakeClientError("InvalidAccessKeyId", 403, "The key AKIDEXAMPLE does not exist")
+    assert photo_storage.failure(error) == "FakeClientError InvalidAccessKeyId (HTTP 403)"
+    assert photo_storage.failure(FakeClientError("SignatureDoesNotMatch", 403, "x")).endswith(
+        "SignatureDoesNotMatch (HTTP 403)")
+    assert photo_storage.failure(ConnectionError("r2 down")) == "ConnectionError"
+    odd = photo_storage.failure(FakeClientError("AKIDEXAMPLE s3cr3t-example", None, "x"))
+    assert odd == "FakeClientError (unreadable code)" and "s3cr3t" not in odd
+
+
+def test_failure_with_botocores_own_client_error():
+    botocore = pytest.importorskip("botocore.exceptions")
+    error = botocore.ClientError({"Error": {"Code": "AccessDenied", "Message": "AKIDEXAMPLE denied"},
+                                  "ResponseMetadata": {"HTTPStatusCode": 403}}, "PutObject")
+    assert photo_storage.failure(error) == "ClientError AccessDenied (HTTP 403)"
+
+
+def test_upload_failure_logs_the_code_without_key_material(w, store, capsys):
+    def put(key, data, content_type):
+        raise FakeClientError("InvalidAccessKeyId", 403, "The key AKIDEXAMPLE does not exist")
+    store.put = put
+    assert upload(w).status_code == 502
+    out = capsys.readouterr().out
+    assert "R2 upload failed: FakeClientError InvalidAccessKeyId (HTTP 403)" in out
+    assert "AKIDEXAMPLE" not in out
+
+
 def test_upload_errors(w, store):
     assert upload(w, data=b"not an image").status_code == 415
     store.fail = True

@@ -107,7 +107,7 @@ def upload(db, user_id: str, raw: bytes, now: Optional[datetime] = None) -> Dict
     try:
         storage.put(key, data, "image/jpeg")
     except Exception as error:
-        print(f"⚠️ R2 upload failed: {type(error).__name__}")
+        print(f"⚠️ R2 upload failed: {photo_storage.failure(error)}")
         raise ChallengeError(502, "The photo couldn't be saved, try again", code="storage_error")
     db.photos.insert_one({"id": photo_id, "ownerId": user_id, "key": key, "width": width, "height": height,
                           "bytes": len(data), "createdAt": moment, "friendChallengeId": None,
@@ -234,7 +234,7 @@ def _delete_object(db, key: str, now: datetime) -> None:
         storage.delete(key)
         db.photo_purge.delete_one({"key": key})
     except Exception as error:
-        print(f"⚠️ R2 delete queued for retry: {type(error).__name__}")
+        print(f"⚠️ R2 delete queued for retry: {photo_storage.failure(error)}")
         try:
             db.photo_purge.insert_one({"key": key, "since": now})
         except DuplicateKeyError:

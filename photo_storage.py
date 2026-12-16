@@ -101,6 +101,26 @@ class R2Storage:
             "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=int(expires_in))
 
 
+_ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9.]{0,63}")
+
+
+def failure(error: BaseException) -> str:
+    """For logs: the exception class, plus R2's error code and HTTP status when R2 answered,
+    e.g. "ClientError InvalidAccessKeyId (HTTP 403)". Never R2's message: it can name the key id."""
+    parts = [type(error).__name__]
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        code = str((response.get("Error") or {}).get("Code") or "")
+        if _ERROR_CODE.fullmatch(code):
+            parts.append(code)
+        elif code:
+            parts.append("(unreadable code)")
+        status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        if isinstance(status, int):
+            parts.append(f"(HTTP {status})")
+    return " ".join(parts)
+
+
 _lock = threading.Lock()
 _storage = None
 _reason = ""
