@@ -1398,8 +1398,17 @@ def startup_event():
             ensure_alumni_indexes(db)
             import friend_challenges
             friend_challenges.ensure_indexes(db)
+            import photos
+            photos.ensure_indexes(db)
         except Exception as challenge_idx_err:
             print(f"❌ Challenge index creation failed: {challenge_idx_err}")
+
+        # 2.1 photos: R2 (EU) on or off, never a key in the log
+        try:
+            import photo_storage
+            print(photo_storage.describe())
+        except Exception as r2_err:
+            print(f"❌ R2 setup failed: {type(r2_err).__name__}")
 
         # ✅ APNs: Validate push notification configuration
         from notification_system import validate_apns_config
@@ -1648,6 +1657,9 @@ def _perform_full_deletion(user_id: str):
         notification_prefs.delete_user(db, user_id)
         import friend_challenges                 # 2.1: open ones end, completed ones show "Deleted user"
         friend_challenges.delete_user(db, user_id)
+        import photos                            # 2.1: every photo this account uploaded (R2 object + record)
+        photos_deleted = photos.delete_user(db, user_id)
+        print(f"  11b. Deleted {photos_deleted} photos")
         shared_result = db.shared_tasks.delete_many({"creatorId": user_id})
         print(f"  11. Deleted {shared_result.deleted_count} old shared-task links")
         
@@ -3038,6 +3050,30 @@ async def telegram_webhook(request: Request):
                 print(f"⚠️ User {user_id_to_ban} not found in database")
                 return {"ok": True, "action": "user_not_found"}
         
+        # 2.1: "rmphoto_[photo_id]" removes a reported friend challenge photo
+        if callback_data.startswith("rmphoto_"):
+            photo_id = callback_data[len("rmphoto_"):]
+            if not photo_id:
+                raise HTTPException(status_code=400, detail="Invalid photo ID")
+            from starlette.concurrency import run_in_threadpool
+            import photos
+            removed = await run_in_threadpool(photos.remove, get_db(), photo_id)
+            from telegram_notifications import answer_callback_query, edit_message_text
+            await answer_callback_query(
+                callback_query_id,
+                text="✅ Photo removed" if removed else "Photo was already gone",
+                show_alert=True
+            )
+            if message_id and chat_id:
+                timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+                await edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    new_text=f"🗑 *Photo removed*\n\n• Photo ID: `{photo_id}`\n• Removed At: `{timestamp}`",
+                    buttons=[]
+                )
+            return {"ok": True, "action": "photo_removed" if removed else "photo_not_found"}
+
         # Handle "unban_[user_id]" callback
         if callback_data.startswith("unban_"):
             user_id_to_unban = callback_data[6:]  # Remove "unban_" prefix
