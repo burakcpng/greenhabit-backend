@@ -14,6 +14,9 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # Telegram API base URL
 TELEGRAM_API_BASE = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+# Every message: no link previews, so Telegram never fetches or caches a linked
+# page or photo (reported photos are sent as 24-hour links). Bot API 7.0+.
+NO_LINK_PREVIEW = {"is_disabled": True}
 
 
 async def send_telegram_message(message: str) -> dict:
@@ -37,7 +40,8 @@ async def send_telegram_message(message: str) -> dict:
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
-        "parse_mode": "Markdown"
+        "parse_mode": "Markdown",
+        "link_preview_options": NO_LINK_PREVIEW,
     }
     
     try:
@@ -85,6 +89,7 @@ async def send_message_with_buttons(
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
         "parse_mode": "Markdown",
+        "link_preview_options": NO_LINK_PREVIEW,
         "reply_markup": {
             "inline_keyboard": buttons
         }
@@ -245,7 +250,8 @@ async def edit_message_text(
         "chat_id": chat_id,
         "message_id": message_id,
         "text": new_text,
-        "parse_mode": "Markdown"
+        "parse_mode": "Markdown",
+        "link_preview_options": NO_LINK_PREVIEW,
     }
     
     if buttons:

@@ -396,6 +396,44 @@ def test_report_message_has_view_remove_and_ban(monkeypatch):
     assert "abc123" in sent["message"] and "own" in sent["message"]
 
 
+def test_every_telegram_message_has_link_previews_off(monkeypatch):
+    """Telegram never fetches or caches a linked page or a reported photo."""
+    import asyncio
+    sent = []
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"result": {"message_id": 1}}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None):
+            sent.append((url.rsplit("/", 1)[-1], json))
+            return FakeResponse()
+
+    monkeypatch.setattr(telegram_notifications, "TELEGRAM_TOKEN", "test-token")
+    monkeypatch.setattr(telegram_notifications, "TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setattr(telegram_notifications.httpx, "AsyncClient", FakeClient)
+    asyncio.run(telegram_notifications.send_telegram_message("plain"))
+    asyncio.run(telegram_notifications.send_photo_report_notification(
+        "r1", "rep", "own", "abc123", "spam", "https://fake.eu.example/photos/abc123.jpg"))
+    asyncio.run(telegram_notifications.send_ugc_report_notification("rep", "own", "profile", "spam", "r2"))
+    asyncio.run(telegram_notifications.edit_message_text("1", 5, "done", buttons=[]))
+    assert [method for method, _ in sent] == ["sendMessage", "sendMessage", "sendMessage", "editMessageText"]
+    assert all(payload["link_preview_options"] == {"is_disabled": True} for _, payload in sent)
+
+
 # ======================== MODERATION (Telegram Remove photo) ========================
 
 SECRET = "s3cret-token_ABC"
