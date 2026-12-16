@@ -67,7 +67,7 @@ def team_challenge(world, who="admin", title="Clean the park"):
 def test_everything_is_on_until_turned_off(world):
     assert settings(world, "member").json() == {"newFollowers": True, "challengeSharing": True, "likesAndAdds": True,
         "teamNewChallenge": True, "teamSuggestionAccepted": True, "teamCompletions": True,
-        "teamWeeklySummary": True}
+        "teamWeeklySummary": True, "friendChallenges": True}
 
 
 def test_turning_one_off_keeps_the_others(world):
@@ -75,7 +75,7 @@ def test_turning_one_off_keeps_the_others(world):
     assert response.status_code == 200
     assert response.json() == {**{"newFollowers": True, "challengeSharing": True, "likesAndAdds": True,
         "teamNewChallenge": True, "teamSuggestionAccepted": True, "teamCompletions": True,
-        "teamWeeklySummary": True}, "teamCompletions": False}
+        "teamWeeklySummary": True, "friendChallenges": True}, "teamCompletions": False}
     assert settings(world, "member").json()["teamCompletions"] is False
     assert settings(world, "admin").json()["teamCompletions"] is True, "per account"
 
