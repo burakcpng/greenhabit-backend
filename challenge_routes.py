@@ -643,7 +643,7 @@ class ShareChallengePayload(BaseModel):
 @router.post("/challenges/{challenge_id}/share")
 def share_challenge(challenge_id: str, payload: ShareChallengePayload, background: BackgroundTasks,
                     user_id: str = Depends(get_current_user)):
-    """To friends (people I follow) and/or my team. Returns {"sent", "skipped": [{userId, reason}]}."""
+    """To partners (friends who follow back, and teammates) and/or my team. Returns {"sent", "skipped": [{userId, reason}]}."""
     import challenge_sharing as sharing
     import notification_prefs as prefs
     check_rate_limit(user_id, "challenge_share")
