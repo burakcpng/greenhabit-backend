@@ -11,7 +11,7 @@
 
 set -euo pipefail
 : "${DEMO_PASSWORD:?Set DEMO_PASSWORD (the one used with create_demo_accounts.py --confirm)}"
-export GH_BASE_URL="${GH_BASE_URL:-https://greenhabit-backend.onrender.com/api}"
+export GH_BASE_URL="${GH_BASE_URL:-https://greenhabit-backend-eu.onrender.com/api}"
 
 python3 - <<'PY'
 import json, os, sys, urllib.error, urllib.request

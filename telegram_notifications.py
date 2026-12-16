@@ -19,6 +19,11 @@ TELEGRAM_API_BASE = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 NO_LINK_PREVIEW = {"is_disabled": True}
 
 
+def _public_base_url() -> str:
+    import public_url
+    return public_url.public_base_url()
+
+
 async def send_telegram_message(message: str) -> dict:
     """
     Send a message to the configured Telegram chat.
@@ -179,7 +184,7 @@ _Apple Guideline 1.2 Uyumluluğu_"""
     buttons = [[
         {
             "text": "👤 View Profile",
-            "url": f"https://greenhabit-backend.onrender.com/user/{reported_user_id}"
+            "url": f"{_public_base_url()}/user/{reported_user_id}"
         },
         {
             "text": "🚫 Ban User",
