@@ -904,6 +904,22 @@ def update_privacy_settings(db, user_id: str, settings: Dict) -> Dict:
 
 # ======================== INDEX CREATION ========================
 
+def ensure_profile_unique_index(db) -> bool:
+    """
+    One profile per account. Every read and update uses find_one/update_one by
+    userId, so a second copy was invisible but listed twice in search. If copies
+    exist the index can't be built: log it (run scripts/cleanup_orphan_profiles.py)
+    and carry on, so the other indexes and the server still start.
+    """
+    try:
+        db.user_profiles.create_index([("userId", 1)], unique=True, name="user_profile_unique")
+        return True
+    except Exception as e:                       # DuplicateKeyError / OperationFailure
+        print(f"❌ user_profiles userId unique index not created (duplicate profiles?): {e}. "
+              "Run scripts/cleanup_orphan_profiles.py, then restart.")
+        return False
+
+
 def ensure_social_indexes(db):
     """Create necessary indexes for social features"""
     # Follows indexes
@@ -917,6 +933,7 @@ def ensure_social_indexes(db):
     # User profiles index for ranking and search
     # v2: no totalPoints index: points live in the points ledger
     db.user_profiles.create_index([("displayName", 1)])
+    ensure_profile_unique_index(db)
     
     # Reports indexes (Apple Guideline 1.2 Compliance)
     db.reports.create_index([("reporterId", 1)])
@@ -1190,7 +1207,7 @@ def handle_user_deletion_social(db, user_id: str) -> Dict:
     """
     try:
         # Delete social profile
-        profile_result = db.user_profiles.delete_one({"userId": user_id})
+        profile_result = db.user_profiles.delete_many({"userId": user_id})   # every copy, so none is left behind
         
         # Remove from followers/following
         follows_result = db.follows.delete_many({
@@ -1201,7 +1218,7 @@ def handle_user_deletion_social(db, user_id: str) -> Dict:
         })
         
         # Delete privacy settings
-        db.user_privacy.delete_one({"userId": user_id})
+        db.user_privacy.delete_many({"userId": user_id})
         
         return {
             "profile_deleted": profile_result.deleted_count,

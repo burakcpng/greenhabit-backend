@@ -126,6 +126,8 @@ def share(db, sender_id: str, challenge_id: str, *, recipient_ids: Optional[Iter
     viewer = cs._Viewer(db, sender_id)
     if not viewer.can_see(challenge):
         raise ChallengeError(404, "Challenge not found")
+    if cs.requires_friend(challenge):           # 2.1: invite a friend to it instead
+        raise cs.requires_friend_error("shared")
     if not shareable(db, challenge, sender_id):
         raise ChallengeError(403, "This challenge can't be shared: its creator's profile is private")
     note = _clean_message(message)

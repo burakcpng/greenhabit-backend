@@ -146,7 +146,7 @@ class TestAccountDeletion:
         assert db.user_challenges.count_documents({"userId": me}) == 0
         assert db.points_ledger.count_documents({"userId": me}) == 0
         assert db.challenges.count_documents({"scope": "user", "creatorId": me}) == 0
-        assert db.challenges.count_documents({"scope": "global"}) == 83            # catalog untouched
+        assert db.challenges.count_documents({"scope": "global"}) == 83 + 38       # catalog untouched
 
         kept = db.user_challenges.find_one({"id": theirs["id"]})
         assert kept is not None and kept["sourceCreatorId"] is None and kept["title"] == "Creator text"

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "categories": [
     {"key": "physical", "name": "Physical"},
     {"key": "night_nature_camping", "name": "Night / Nature / Camping"},
@@ -8,6 +8,7 @@
     {"key": "food_cooking", "name": "Food / Cooking"},
     {"key": "fun_games_performance", "name": "Fun / Games / Performance"},
     {"key": "calm_mental", "name": "Calm / Mental"},
+    {"key": "friends", "name": "With friends"},
     {"key": "other", "name": "Other"}
   ],
   "challenges": [
@@ -100,6 +101,44 @@
     {"key": "G81", "category": "calm_mental", "points": 4, "title": "Never use one word for a whole day", "description": "Don't use a word chosen by a friend at all for a day."},
     {"key": "G82", "category": "calm_mental", "points": 6, "title": "Spend a day without speaking, communicate in writing", "description": "For 24 hours, communicate only in writing or with gestures, without speaking."},
 
-    {"key": "G83", "category": "other", "points": 2, "title": "Give a stranger a compliment for no reason", "description": "Give someone you don't know a sincere compliment, with nothing expected in return, just so they feel good."}
+    {"key": "G83", "category": "other", "points": 2, "title": "Give a stranger a compliment for no reason", "description": "Give someone you don't know a sincere compliment, with nothing expected in return, just so they feel good."},
+    {"key": "F1", "category": "friends", "points": 3, "requiresFriend": true, "title": "Blindfolded taste test", "description": "Take turns feeding each other small bites while blindfolded and guess what each one is. Check for allergies first. Take a photo of your faces."},
+    {"key": "F2", "category": "friends", "points": 2, "requiresFriend": true, "title": "Draw your friend from memory", "description": "Both of you draw each other from memory, then put the drawings side by side and take a photo."},
+    {"key": "F3", "category": "friends", "points": 2, "requiresFriend": true, "title": "Finish each other's drawing", "description": "Swap the paper every 30 seconds until you've finished one drawing together."},
+    {"key": "F4", "category": "friends", "points": 5, "requiresFriend": true, "title": "Same outfit on a 10 EUR thrift budget", "description": "Each of you spends at most 10 EUR at a second-hand shop to put together matching outfits. Take a photo wearing them."},
+    {"key": "F5", "category": "friends", "points": 3, "requiresFriend": true, "title": "Partner push-ups with a high five", "description": "Do 20 push-ups side by side, with a high five at the top of every rep."},
+    {"key": "F6", "category": "friends", "points": 3, "requiresFriend": true, "title": "10-minute pantry cook-off", "description": "Pick 5 shared ingredients and each cook something against a 10-minute timer. Take a photo of both dishes."},
+    {"key": "F7", "category": "friends", "points": 2, "requiresFriend": true, "title": "Plank-off", "description": "Hold a plank at the same time. The last one still holding picks your next challenge."},
+    {"key": "F8", "category": "friends", "points": 3, "requiresFriend": true, "title": "Photo scavenger hunt on a walk", "description": "Make a list of 10 things (something blue, something round, a funny sign...) and photograph all of them on one walk."},
+    {"key": "F9", "category": "friends", "points": 2, "requiresFriend": true, "title": "Bad karaoke battle", "description": "Sing a song as badly and as committed as you can. You're judged on commitment, not on singing."},
+    {"key": "F10", "category": "friends", "points": 4, "requiresFriend": true, "title": "Walk or run 5 km together", "description": "Cover 5 km together and leave nobody behind."},
+    {"key": "F11", "category": "friends", "points": 5, "requiresFriend": true, "title": "Sunrise to sunset together", "description": "Watch both the sunrise and the sunset together on the same day, and do something outdoors in between."},
+    {"key": "F12", "category": "friends", "points": 3, "requiresFriend": true, "title": "Kindness relay", "description": "Each of you does 3 small acts of kindness on the same day. Share a photo or a short note as proof."},
+    {"key": "F13", "category": "friends", "points": 4, "requiresFriend": true, "title": "Same recipe, different kitchens", "description": "Cook the same recipe at the same time over a video call. Works long distance."},
+    {"key": "F14", "category": "friends", "points": 5, "requiresFriend": true, "title": "Book sprint", "description": "Read the same short book, then talk about it on a call once you've both finished. Works long distance."},
+    {"key": "F15", "category": "friends", "points": 4, "requiresFriend": true, "title": "Step count week", "description": "Compare your steps for 7 days. The winner picks your next challenge. Works long distance."},
+    {"key": "F16", "category": "friends", "points": 4, "requiresFriend": true, "title": "Language pair", "description": "Each of you learns 20 phrases in a new language, then quiz each other."},
+    {"key": "F17", "category": "friends", "points": 3, "requiresFriend": true, "title": "Mirror twins", "description": "Wear the same outfit, mirror each other's movements in public for 1 minute, and take a photo."},
+    {"key": "F18", "category": "friends", "points": 2, "requiresFriend": true, "title": "Blind artist", "description": "One of you draws with eyes closed while the other describes what to draw. Take a photo of the result."},
+    {"key": "F19", "category": "friends", "points": 4, "requiresFriend": true, "title": "Newspaper fashion show", "description": "In 10 minutes, make outfits for each other from only newspaper and tape, then walk the runway."},
+    {"key": "F20", "category": "friends", "points": 4, "requiresFriend": true, "title": "Silly street interview", "description": "Ask a stranger a ridiculous question, like which is the best tomato this month. Only film them if they agree."},
+    {"key": "F21", "category": "friends", "points": 3, "requiresFriend": true, "title": "Fake nature documentary", "description": "Film a 1-minute documentary about a pet, a housemate or a bird, narrated in your most serious voice."},
+    {"key": "F22", "category": "friends", "points": 3, "requiresFriend": true, "title": "Silent movie dub", "description": "Dub a 2-minute scene from a silent movie with your own voices."},
+    {"key": "F23", "category": "friends", "points": 2, "requiresFriend": true, "title": "Staring contest", "description": "Sit face to face while one of you makes funny faces. Whoever laughs first buys the other a coffee."},
+    {"key": "F24", "category": "friends", "points": 3, "requiresFriend": true, "title": "Dare swap", "description": "Give each other 5 harmless dares and complete them all. Nobody gets hurt or embarrassed against their will."},
+    {"key": "F25", "category": "friends", "points": 5, "requiresFriend": true, "title": "Secret agent mission", "description": "Send your friend coded clues so they can find you somewhere the next day. Finish with a secret handshake."},
+    {"key": "F26", "category": "friends", "points": 4, "requiresFriend": true, "title": "Opposite day", "description": "For 24 hours, both of you do everything backwards: dinner for breakfast, clothes inside out. Share 3 photos as proof."},
+    {"key": "F27", "category": "friends", "points": 5, "requiresFriend": true, "title": "Matching hat tour", "description": "Wear the same silly hat in the city for 1 hour. Get at least 3 people to take a photo with you."},
+    {"key": "F28", "category": "friends", "points": 4, "requiresFriend": true, "title": "Mannequin challenge", "description": "Freeze like mannequins in a shop or public place for 30 seconds. Only film where it's allowed."},
+    {"key": "F29", "category": "friends", "points": 3, "requiresFriend": true, "title": "Tall tale", "description": "Tell a stranger an outrageous but harmless story, like being a famous explorer, while your friend plays along. Stop if anyone seems uncomfortable."},
+    {"key": "F30", "category": "friends", "points": 6, "requiresFriend": true, "title": "Teach a made-up dance", "description": "Invent a short dance and teach it to at least 3 people in a park. Only film them if they agree."},
+    {"key": "F31", "category": "friends", "points": 2, "requiresFriend": true, "title": "Long-distance mirror", "description": "Do the same moves at the same time on a video call and share a screenshot. Works long distance."},
+    {"key": "F32", "category": "friends", "points": 5, "requiresFriend": true, "title": "Mystery stop", "description": "Get off at a random bus or tram stop you've never been to and find your way back without a map app. Keep your phone for emergencies."},
+    {"key": "F33", "category": "friends", "points": 3, "requiresFriend": true, "title": "Coin-flip walk", "description": "Walk for 1 hour and let a coin decide the direction at every junction. Take a photo of where you end up."},
+    {"key": "F34", "category": "friends", "points": 3, "requiresFriend": true, "title": "Ingredient sabotage", "description": "Each of you picks one odd ingredient that the other has to put in their dish. Cook, swap plates and eat. Mind allergies."},
+    {"key": "F35", "category": "friends", "points": 6, "requiresFriend": true, "title": "Busking duo", "description": "Play or sing in the street for 15 minutes where it's allowed, then spend whatever you earn on ice cream."},
+    {"key": "F36", "category": "friends", "points": 2, "requiresFriend": true, "title": "Recreate an old photo", "description": "Find an old photo of the two of you and recreate it with the same poses. Share them side by side."},
+    {"key": "F37", "category": "friends", "points": 5, "requiresFriend": true, "title": "No-phone day together", "description": "Spend 24 hours together without phones. Emergency calls are fine."},
+    {"key": "F38", "category": "friends", "points": 5, "requiresFriend": true, "title": "Cold dip together", "description": "Go into a cold lake, river or sea together for at least 30 seconds. Never alone, only at a safe spot, and warm up right after."}
   ]
 }

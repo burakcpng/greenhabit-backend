@@ -3,6 +3,7 @@ Rewards helpers for GreenHabit: streak calculation and the user profile
 document. Achievements were replaced by badges (badge_system.py).
 """
 
+from pymongo.errors import DuplicateKeyError
 from datetime import datetime, date, timedelta
 from typing import List, Dict, Optional
 
@@ -88,17 +89,22 @@ def get_user_profile(db, user_id: str) -> Dict:
     
     if not profile:
         streak_info = calculate_streak(db, user_id)
-        
-        profile = {
-            "userId": user_id,
-            "unlockedAchievements": [],
-            "currentStreak": streak_info["currentStreak"],
-            "longestStreak": streak_info["longestStreak"],
-            "createdAt": datetime.utcnow(),
-            "updatedAt": datetime.utcnow()
-        }
-        
-        db.user_profiles.insert_one(profile)
+        now = datetime.utcnow()
+        # Upsert, not insert: two requests right after sign-up used to both see no
+        # profile and both insert one (a duplicate). With the unique userId index the
+        # second one only finds the first; a duplicate-key race just re-reads it.
+        try:
+            db.user_profiles.update_one({"userId": user_id}, {"$setOnInsert": {
+                "userId": user_id,
+                "unlockedAchievements": [],
+                "currentStreak": streak_info["currentStreak"],
+                "longestStreak": streak_info["longestStreak"],
+                "createdAt": now,
+                "updatedAt": now,
+            }}, upsert=True)
+        except DuplicateKeyError:
+            pass
+        profile = db.user_profiles.find_one({"userId": user_id})
     
     # Remove MongoDB _id
     if "_id" in profile:

@@ -47,7 +47,7 @@ def main(argv=None, db=None) -> int:
     parser.add_argument("--confirm", action="store_true", help="write the changes (default: dry run)")
     args = parser.parse_args(argv)
 
-    doc, errors = challenge_system.load_seed_file(args.file)
+    doc, errors = challenge_system.load_seed_file(args.file, allow_friend=True)
     if errors:
         print(f"Seed file is invalid ({len(errors)} problem(s)); nothing was written:", file=sys.stderr)
         for error in errors:
