@@ -76,13 +76,28 @@ def get_challenges(
 @router.get("/challenges/suggestions")
 def get_challenge_suggestions(
     category: Optional[str] = Query(None),
-    limit: int = Query(cs.SUGGESTION_DEFAULT),
+    limit: Optional[int] = Query(None),
+    daily: bool = Query(False),
+    refresh: bool = Query(False),
+    tz: Optional[str] = Query(None),
+    x_client_features: Optional[str] = Header(None),
     user_id: str = Depends(get_current_user),
 ):
-    """Random catalog/team challenges I haven't added; replaces /ai/generate-tasks."""
+    """
+    Without `daily` (older apps): random catalog/team challenges I haven't added, as before.
+    `daily=1` (2.1 Home): 3 from my interests + 1 from elsewhere, the same all local day
+    (`tz`), a new set on `refresh=1` or when my interests change. See daily_suggestions.py.
+    """
     check_rate_limit(user_id, "challenge_suggest")
     try:
-        challenges = cs.suggest_challenges(_db(), user_id, category=category, limit=limit)
+        if daily:
+            import daily_suggestions
+            challenges = daily_suggestions.daily_suggestions(
+                _db(), user_id, tz_id=tz, refresh=refresh, friend_features=_friend_features(x_client_features),
+                limit=daily_suggestions.DAILY_LIMIT if limit is None else limit)
+            return _jsonable({"challenges": challenges, "count": len(challenges)})
+        challenges = cs.suggest_challenges(_db(), user_id, category=category,
+                                           limit=cs.SUGGESTION_DEFAULT if limit is None else limit)
     except cs.ChallengeError as e:
         raise _http(e)
     return _jsonable({"challenges": challenges, "count": len(challenges)})

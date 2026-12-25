@@ -682,6 +682,8 @@ from challenge_system import (
     USER_CATEGORIES as _CHALLENGE_CATEGORIES,
 )
 _ALLOWED_TASK_CATEGORIES = set(_CHALLENGE_CATEGORY_KEYS)
+from challenge_system import CATEGORY_KEYS as _ALL_CATEGORY_KEYS
+_ALLOWED_INTERESTS = set(_ALL_CATEGORY_KEYS)          # every category, "friends" included
 
 
 def _validate_task_category(category: Optional[str]):
@@ -1328,10 +1330,11 @@ async def update_preferences(
             update_data["country"] = country
         if interests:
             # v2: interests are challenge categories
-            unknown = [i for i in interests if i not in _ALLOWED_TASK_CATEGORIES]
+            # 2.1: "With friends" (friends) is an interest too, though not a category for own items.
+            unknown = [i for i in interests if i not in _ALLOWED_INTERESTS]
             if unknown:
                 raise HTTPException(status_code=422, detail=f"Unknown interests {unknown}. "
-                                                            f"Allowed: {sorted(_ALLOWED_TASK_CATEGORIES)}")
+                                                            f"Allowed: {sorted(_ALLOWED_INTERESTS)}")
             update_data["interests"] = list(dict.fromkeys(interests))
         if language:
             update_data["language"] = language
@@ -1405,6 +1408,8 @@ def startup_event():
             ensure_ledger_indexes(db)
             ensure_suggestion_indexes(db)
             ensure_social_indexes(db)
+            import daily_suggestions
+            daily_suggestions.ensure_indexes(db)
             from badge_system import ensure_badge_indexes
             ensure_badge_indexes(db)
             import challenge_sharing
@@ -1645,6 +1650,7 @@ def _perform_full_deletion(user_id: str):
         # ── Phase 4: Notification System ───────────────────────
         tokens_result = db.device_tokens.delete_many({"userId": user_id})
         print(f"   5. Deleted {tokens_result.deleted_count} device tokens")
+        db.daily_suggestions.delete_many({"userId": user_id})      # 2.1 Home suggestions
         
         # ── Phase 5: Streak & Completion History ───────────────
         completions_result = db.habit_completions.delete_many({"userId": user_id})
