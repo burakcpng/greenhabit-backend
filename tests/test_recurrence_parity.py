@@ -19,11 +19,12 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from habit_system import occurs_on
+from tests.ios_repo import ios_path
 
 BACKEND_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURE_PATH = os.path.join(BACKEND_ROOT, "tests", "fixtures", "recurrence_cases.json")
-# When the backend is checked out inside the iOS repo (the local layout).
-CANONICAL_PATH = os.path.join(os.path.dirname(BACKEND_ROOT), "shared", "recurrence_cases.json")
+# The iOS repo next to the backend or around it (see tests/ios_repo.py).
+CANONICAL_PATH = ios_path("shared", "recurrence_cases.json")
 
 with open(FIXTURE_PATH, encoding="utf-8") as fixture_file:
     FIXTURE = json.load(fixture_file)
@@ -74,7 +75,7 @@ def test_fixture_covers_every_recurrence_type_and_edge():
 
 def test_backend_copy_matches_canonical_copy():
     """Catches a fixture edited in one repo only. Skipped when the iOS repo is not around (CI, Render)."""
-    if not os.path.isfile(CANONICAL_PATH):
+    if not CANONICAL_PATH or not os.path.isfile(CANONICAL_PATH):
         pytest.skip("canonical fixture not reachable from this checkout")
     with open(CANONICAL_PATH, "rb") as canonical, open(FIXTURE_PATH, "rb") as local:
         assert canonical.read() == local.read(), (

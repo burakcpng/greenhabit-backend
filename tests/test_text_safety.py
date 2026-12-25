@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import pytest
 
+from tests.ios_repo import ios_path
 from utils.text_safety import ProfanityFilter
 
 REALISTIC_TITLES = [
@@ -113,9 +114,8 @@ def test_validate_content_raises_with_the_field_name():
 
 def test_same_rule_as_the_ios_filter():
     """The map and the units must match ContentSafetyFilter.swift."""
-    swift = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                         "GreenHabit", "ContentSafetyFilter.swift")
-    if not os.path.exists(swift):
+    swift = ios_path("GreenHabit", "ContentSafetyFilter.swift")
+    if not swift or not os.path.exists(swift):
         pytest.skip("iOS sources not next to the backend")
     source = open(swift, encoding="utf-8").read()
     for unit in ProfanityFilter.NUMBER_UNITS:
@@ -131,7 +131,7 @@ def test_same_rule_as_the_ios_filter():
 
 BACKEND_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPUS_PATH = os.path.join(BACKEND_ROOT, "tests", "fixtures", "content_filter_corpus.json")
-CANONICAL_CORPUS_PATH = os.path.join(os.path.dirname(BACKEND_ROOT), "shared", "content_filter_corpus.json")
+CANONICAL_CORPUS_PATH = ios_path("shared", "content_filter_corpus.json")
 
 with open(CORPUS_PATH, encoding="utf-8") as corpus_file:
     CORPUS = json.load(corpus_file)
@@ -166,7 +166,7 @@ def test_corpus_obscene_texts_are_refused(text):
 
 
 def test_corpus_copy_matches_the_canonical_file():
-    if not os.path.exists(CANONICAL_CORPUS_PATH):
+    if not CANONICAL_CORPUS_PATH or not os.path.exists(CANONICAL_CORPUS_PATH):
         pytest.skip("iOS repo not next to the backend")
     with open(CANONICAL_CORPUS_PATH, "rb") as canonical, open(CORPUS_PATH, "rb") as copy:
         assert canonical.read() == copy.read(), "run scripts/sync_recurrence_fixture.sh in the iOS repo"
