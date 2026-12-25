@@ -19,7 +19,7 @@ Prints counts and field names only: never names, emails or other profile values.
 displayName, createdAt and updatedAt, and which copy is kept.
 Dry run by default; --confirm writes.
 
-Usage (from GREENHABİTBACK/):
+Usage (from the backend repo root, e.g. ~/Developer/greenhabit-backend):
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/cleanup_orphan_profiles.py            # dry run
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/cleanup_orphan_profiles.py --confirm  # write
 """
