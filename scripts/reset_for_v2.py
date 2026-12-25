@@ -24,7 +24,7 @@ With --wipe-user-data (and --confirm), also starts everyone fresh:
 
 Without --confirm nothing is changed: the script only prints what it would do.
 
-Usage (from GREENHABİTBACK/):
+Usage (from the backend repo root, e.g. ~/Developer/greenhabit-backend):
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/reset_for_v2.py
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/reset_for_v2.py --confirm
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/reset_for_v2.py --wipe-user-data --confirm

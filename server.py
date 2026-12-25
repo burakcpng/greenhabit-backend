@@ -45,6 +45,20 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "X-User-Id"],
 )
 
+
+# 2.1: the old Oregon service runs with REDIRECT_TO set and forwards everything
+# to Frankfurt (308 keeps method and body), except the AASA file and /healthz.
+# Added after CORS, so it is the outermost layer and runs first.
+@app.middleware("http")
+async def legacy_host_redirect(request, call_next):
+    import public_url
+    target = public_url.redirect_target()
+    if target and request.url.path not in public_url.REDIRECT_EXEMPT_PATHS:
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse(public_url.redirect_url(target, request.url.path, request.url.query),
+                                status_code=308)
+    return await call_next(request)
+
 # get_db, sanitize_doc, sanitize_docs are imported from db.py
 
 # ======================== DATABASE UNAVAILABLE → 503 ========================
@@ -1346,6 +1360,11 @@ async def update_preferences(
 def startup_event():
     """Initialize resources on startup"""
     print("🚀 GreenHabit API starting up...")
+    import public_url
+    if public_url.redirect_target():
+        # Old-address service: no database, no indexes, no APNs; it only redirects.
+        print(f"↪️ Redirect mode: every request goes to {public_url.redirect_target()} (database not opened)")
+        return
     # Trigger DB connection
     try:
         db = get_db()
@@ -2931,6 +2950,12 @@ def register_token_endpoint(
 
 
 # ======================== TELEGRAM WEBHOOK (Moderation) ========================
+
+def public_url_base() -> str:
+    """The address in links we hand out (PUBLIC_BASE_URL, default Frankfurt)."""
+    import public_url
+    return public_url.public_base_url()
+
 # Apple Guideline 1.2 Compliance: Instant moderation actions from Telegram
 
 from fastapi import Request
@@ -3028,7 +3053,7 @@ async def telegram_webhook(request: Request):
                     unban_buttons = [[
                         {
                             "text": "👤 View Profile",
-                            "url": f"https://greenhabit-backend.onrender.com/user/{user_id_to_ban}"
+                            "url": f"{public_url_base()}/user/{user_id_to_ban}"
                         },
                         {
                             "text": "✅ Unban User",
@@ -3105,7 +3130,7 @@ async def telegram_webhook(request: Request):
                     reban_buttons = [[
                         {
                             "text": "👤 View Profile",
-                            "url": f"https://greenhabit-backend.onrender.com/user/{user_id_to_unban}"
+                            "url": f"{public_url_base()}/user/{user_id_to_unban}"
                         },
                         {
                             "text": "🚫 Ban User",
@@ -3409,7 +3434,7 @@ def _join_page_html(code: str) -> str:
     if not app_store_id.isdigit():
         app_store_id = _DEFAULT_APP_STORE_ID
     store_url = f"https://apps.apple.com/app/id{app_store_id}"
-    universal = f"https://greenhabit-backend.onrender.com/join/{code}"
+    universal = f"{public_url_base()}/join/{code}"
     banner = f'<meta name="apple-itunes-app" content="app-id={app_store_id}, app-argument={_esc(universal, quote=True)}">'
     return (_JOIN_PAGE_HTML
             .replace("__SMART_BANNER__", banner)

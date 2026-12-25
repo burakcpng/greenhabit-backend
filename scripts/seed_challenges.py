@@ -13,7 +13,7 @@ Seed (or re-seed) the general challenge catalog from seed/challenges_general.jso
 
 Dry run by default; --confirm writes.
 
-Usage (from GREENHABİTBACK/):
+Usage (from the backend repo root, e.g. ~/Developer/greenhabit-backend):
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/seed_challenges.py
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/seed_challenges.py --confirm
 """

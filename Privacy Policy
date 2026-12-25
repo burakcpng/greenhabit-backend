@@ -1,0 +1,85 @@
+# PRIVACY POLICY
+
+**Last updated: 16 December 2026**
+
+This policy explains what personal data the GreenHabit app ("App", "we") collects, why we use it, where it is stored, and your rights under the EU General Data Protection Regulation (GDPR).
+
+## 1. Who Is Responsible
+The data controller is **Burak Çapanoğlu**, the developer of GreenHabit, based in Brno, Czech Republic. For anything about your data, write to **burakcpnoglu01@gmail.com**.
+
+## 2. Information We Collect
+**2.1 Information You Provide:**
+- **Account Data**: If you sign up with email, your email address and password (we store only a secure hash of the password). If you use Sign in with Apple, the name and email address Apple shares with us (this can be a private relay address).
+- **Profile Data**: Display Name, Bio, and Country Preference.
+- **Activity Data**: The challenges and tasks you add, plan and complete, their completion dates, and the points, badges and streaks you earn.
+- **Social Data**: Who you follow and who follows you, your team, your friend challenges, likes, shares and blocks.
+- **User Content**: Challenges, notes and suggestions you write, reports you send, and photos you choose to attach when you complete a friend challenge. Before a photo is stored it is resized and saved again without its metadata, so its location and camera details are removed.
+
+**2.2 Automatically Collected Information:**
+- **Push Token**: A token for your device, so we can send the notifications you turn on.
+- **Device Data**: Basic device model and OS version for crash logging and support.
+- **Analytics Data**: We use Apple’s native App Store Connect Analytics to collect anonymous usage data (e.g., app installations, crashes, and session frequency). This data is aggregated by Apple and does not identify individual users.
+- **No Third-Party Tracking**: We do not use any third-party tracking or analytics SDKs (such as Google Analytics or Mixpanel).
+
+## 3. How We Use Your Information and Why We May
+- **Providing the service you sign up for** (performance of a contract, Art. 6(1)(b) GDPR): your account and sign-in, challenges and tasks, points, badges and streaks, teams, friends and friend challenges, the photos you choose to share with a friend, and the reminders and notifications you turn on.
+- **Safety and moderation** (legitimate interest, Art. 6(1)(f) GDPR, in keeping the community safe): handling reports, removing content that breaks our rules, and blocking or suspending accounts.
+- **Crash diagnostics** (legitimate interest, Art. 6(1)(f) GDPR, in keeping the App working): device model and OS version when something goes wrong.
+
+We do not sell your data, do not use it for advertising, and do not make automated decisions about you that have legal or similarly significant effects.
+
+## 4. Who Can See Your Data
+**4.1 Public Visibility**: Your Profile is visible in Search/Leaderboards unless you toggle "Private Profile" in Settings.
+
+**4.2 Team Visibility**: When you join a Team, members can see your contribution.
+
+**4.3 Friend Challenge Photos**: A photo you attach to a friend challenge is private. It is never public; only you and the friend you did that challenge with can open it, through a link that expires after 10 minutes. If you block each other, or if the friend reports the photo, they can no longer see it. When a photo is reported, our moderators can open it through a link that expires after 24 hours (see 5.3), so they can review it and remove it if it breaks the rules.
+
+## 5. Service Providers and Where Your Data Is Stored
+We use these providers (processors) to run GreenHabit. Each receives only what it needs for its purpose:
+- **Render** (Render Services, Inc.): hosts the GreenHabit server, which processes all App data. Location: Frankfurt, Germany (European Union).
+- **MongoDB Atlas** (MongoDB, Inc.): our database, holding account, profile, activity and social data and your content. Location: Frankfurt, Germany (European Union).
+- **Cloudflare R2** (Cloudflare, Inc.): stores friend challenge photos. Location: European Union (EU jurisdiction storage).
+- **Apple**: Sign in with Apple, and push notifications through the Apple Push Notification service (APNs), which receives your device's push token and the notification text. Location: Apple's servers, including in the United States.
+
+**5.1 Transfers Outside the EU**: Apple processes data outside the European Union, including in the United States, and so does Render for the old server address described in 5.2. These transfers rely on the safeguards the GDPR provides for them, such as the EU-U.S. Data Privacy Framework or the European Commission's Standard Contractual Clauses.
+
+**5.2 Old Server Address**: Older versions of the App, and links shared before we moved, use our old server address. Until it is retired, requests sent to that address pass through Render's servers in the United States (Oregon) and are forwarded to our server in Frankfurt without being stored there.
+
+**5.3 Telegram (Moderation)**: When content is reported, our moderators are notified in a private Telegram channel. Telegram's servers are outside the European Union, and no EU transfer mechanism (such as an adequacy decision or Standard Contractual Clauses) covers this use. That is why Telegram receives only what moderators need: the user IDs involved (never names or email addresses), the report reason, the reported challenge's details and, for a photo, a link to it that expires after 24 hours. These messages are sent with link previews turned off, so Telegram does not fetch or keep a copy of the photo.
+
+## 6. Data Retention & Deletion
+**6.1 Retention**: We keep your data for as long as you have an account.
+
+**6.2 Account Deletion**: You may delete your account at any time in the App (`Profile tab > Edit Profile > Delete Account`). This process is immediate and irreversible. It will permanently erase: your profile, display name, bio, and country; all challenges, tasks, completions, and streak history; achievements and points; team memberships (teams you created will be disbanded); social connections (followers, following); task likes and shares; photos you attached to friend challenges; authentication credentials and device tokens; all cached data on your device including offline queues and widget data. Anonymized records of content reports may be retained for legal compliance and community safety purposes. These records cannot be linked back to your identity.
+
+**6.3 Photos**: A photo you picked but never sent with a completion is deleted after 24 hours. A photo removed by moderators is deleted. When you delete your account, all your photos are deleted; a friend keeps the completed challenge, shown with "Deleted user" and without your photo.
+
+## 7. Your Rights (GDPR)
+You have the right to:
+- **Access**: get a copy of the personal data we hold about you.
+- **Correction**: have inaccurate data corrected (you can also edit your profile in the App).
+- **Deletion**: have your data erased (you can also delete your account in the App, see 6.2).
+- **Data Portability**: receive the data you gave us in a structured, machine-readable format.
+- **Restriction and Objection**: ask us to limit how we use your data, and object to uses based on our legitimate interests (section 3).
+
+To use any of these rights, email **burakcpnoglu01@gmail.com** from the email address on your account, or tell us how to identify your account. We reply within 30 days.
+
+You also have the right to complain to the Czech data protection authority, the Office for Personal Data Protection (Úřad pro ochranu osobních údajů, ÚOOÚ): [uoou.gov.cz](https://uoou.gov.cz).
+
+## 8. Security
+We use industry-standard security measures, including TLS/SSL encryption in transit and **JWT (JSON Web Tokens)** for secure authentication.
+
+## 9. Children's Privacy
+GreenHabit is not directed at children under the age of 16.
+
+## 10. Changes to This Policy
+When we change this policy, we update the "Last updated" date at the top.
+
+## 11. Contact Us
+If you have questions about these Terms or Privacy Policy, please contact us at:
+
+**Developer**: Burak Çapanoğlu
+**Co-Developer**: Serdar Murat Emer
+**Email**: burakcpnoglu01@gmail.com
+**Location**: Brno, Czech Republic

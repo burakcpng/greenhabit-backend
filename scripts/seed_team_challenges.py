@@ -12,7 +12,7 @@ seed/challenges_general.json (keys like M1, M2, ...). Keep the file outside the 
 
 Dry run by default; --confirm writes.
 
-Usage (from GREENHABİTBACK/):
+Usage (from the backend repo root, e.g. ~/Developer/greenhabit-backend):
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/seed_team_challenges.py --team-id <id> --file <path>
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/seed_team_challenges.py --team-id <id> --file <path> --confirm
 """

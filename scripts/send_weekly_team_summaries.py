@@ -9,7 +9,7 @@ team get nothing.
 Meant for a weekly job (e.g. a Render cron job on Monday morning UTC). Dry run
 by default: lists what would be sent and writes nothing; --confirm sends.
 
-Usage (from GREENHABİTBACK/):
+Usage (from the backend repo root, e.g. ~/Developer/greenhabit-backend):
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/send_weekly_team_summaries.py
   MONGO_URL=... DB_NAME=GreenHabit_db python3 scripts/send_weekly_team_summaries.py --confirm
 """
