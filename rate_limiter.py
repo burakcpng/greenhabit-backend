@@ -39,6 +39,8 @@ RATE_LIMITS = {
     "team_mute": {"requests": 30, "window_seconds": 3600},
     "challenge_share": {"requests": 30, "window_seconds": 3600},   # share requests/hour (each up to 20 people)              # 60 likes/hour
     "report": {"requests": 5, "window_seconds": 3600},             # 5 reports/hour
+    "friend_invite": {"requests": 30, "window_seconds": 3600},     # 2.1 friend challenge invitations/hour (20/day enforced separately)
+    "friend_challenge_action": {"requests": 120, "window_seconds": 3600},  # accept/decline/cancel/complete/confirm/hour
 }
 
 # Toggle cooldown: minimum seconds between toggling the same task

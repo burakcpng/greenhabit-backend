@@ -1,5 +1,5 @@
 """
-Sharing a challenge in the app (no web links): to friends (people I follow)
+Sharing a challenge in the app (no web links): to friends (2.1: partners, see friendship.py)
 or to everyone on my team. Recipients see it in their inbox and can Add it
 (a server-side copy, exactly like adding from the catalog: add_to_list) or
 Dismiss it. Replaces the old task sharing.
@@ -9,7 +9,7 @@ Rules
     team (it pays team points).
   • Someone else's community challenge can be shared only while its creator's
     profile is public; my own challenges always (sharing is my choice).
-  • Friends: people I follow. Block (either way) and banned accounts are
+  • Friends: my partners (mutual follows and teammates). Block (either way) and banned accounts are
     skipped without saying why. My team: needs the team's "share" permission.
   • An optional note (140 characters), checked by the profanity filter.
   • Limits: 20 recipients per share, 10 shares a day from one person to the
@@ -153,12 +153,14 @@ def share(db, sender_id: str, challenge_id: str, *, recipient_ids: Optional[Iter
             if member["userId"] != sender_id:
                 targets[member["userId"]] = team_id
     if friends:
-        following = {d["followedId"] for d in db.follows.find(
-            {"followerId": sender_id, "followedId": {"$in": friends}}, {"followedId": 1})}
+        # 2.1: "friends" means partners: people who follow me back, and my teammates.
+        import friendship
+        partners = friendship.partner_ids(db, sender_id)
+        unavailable = friendship.unavailable_ids(db, sender_id, friends)   # skipped below, reason not given
         for friend in friends:
             if friend in targets:
                 continue
-            if friend not in following:
+            if friend not in partners and friend not in unavailable:
                 skipped.append({"userId": friend, "reason": SKIP_NOT_FRIEND})
             else:
                 targets[friend] = None

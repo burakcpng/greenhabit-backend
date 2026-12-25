@@ -33,9 +33,10 @@ def world(monkeypatch):
     people = {role: new_user_id(role) for role in ("ana", "ben", "cem", "dan", "eve")}
     for role, uid in people.items():
         add_profile(db, uid, role.capitalize())
-    # Ana follows Ben and Cem (her friends); Dan is a stranger.
+    # Ana and Ben, Ana and Cem follow each other (friends, 2.1); Dan is a stranger.
     for friend in ("ben", "cem"):
         db.follows.insert_one({"followerId": people["ana"], "followedId": people[friend]})
+        db.follows.insert_one({"followerId": people[friend], "followedId": people["ana"]})
     client = make_client(monkeypatch, db, people["ana"])
     pushes = []
 
@@ -79,6 +80,20 @@ def test_share_with_friends_lands_in_their_inbox_with_a_push(world):
     assert {p[0] for p in world["pushes"]} == {world["ben"], world["cem"]}
     assert world["pushes"][0][1] == "Ana shared a challenge"
     assert world["pushes"][0][3] == {"type": "challenge_shared"}
+
+
+def test_one_way_follows_are_not_friends_but_teammates_are(world):
+    """2.1: share with partners only: mutual follows and teammates."""
+    db = world["db"]
+    db.follows.insert_one({"followerId": world["ana"], "followedId": world["dan"]})     # Ana → Dan only
+    db.follows.insert_one({"followerId": world["eve"], "followedId": world["ana"]})     # Eve → Ana only
+    response = share(world, world["catalog"], recipientIds=[world["dan"], world["eve"]])
+    assert response.json()["sent"] == 0
+    assert {s["reason"] for s in response.json()["skipped"]} == {"not_friend"}
+    team = make_team(db, world["ana"], "Mill")
+    join_team(db, team, world["dan"])
+    response = share(world, world["catalog"], recipientIds=[world["dan"]])
+    assert response.json() == {"sent": 1, "skipped": []}, "a teammate is a partner without following"
 
 
 def test_only_people_i_follow_and_never_myself(world):
@@ -182,11 +197,14 @@ def test_my_own_challenge_can_be_shared_even_with_a_private_profile(world):
     db = world["db"]
     db.user_privacy.update_one({"userId": world["ana"]}, {"$set": {"profilePublic": False}})
     challenge_id = own(world, "ana")
-    assert share(world, challenge_id, recipientIds=[world["ben"]]).json()["sent"] == 1
-    # Ben can't see Ana's challenges normally (private, not followed), but the share lets him add it.
-    as_user(world["ben"])
+    # Dan is Ana's teammate (a partner) but doesn't follow her: he can't see her private
+    # profile's challenges normally, but the share lets him add it.
+    team = make_team(db, world["ana"], "Mill")
+    join_team(db, team, world["dan"])
+    assert share(world, challenge_id, recipientIds=[world["dan"]]).json()["sent"] == 1
+    as_user(world["dan"])
     assert world["client"].post(f"/api/challenges/{challenge_id}/add").status_code == 404
-    [item] = inbox(world, "ben")
+    [item] = inbox(world, "dan")
     response = world["client"].post(f"/api/me/challenge-shares/{item['id']}/add")
     assert response.status_code == 200, response.json()
     assert response.json()["instance"]["challengeId"] == challenge_id
