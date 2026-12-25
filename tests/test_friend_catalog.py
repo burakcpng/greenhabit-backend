@@ -72,9 +72,9 @@ def test_categories_include_friends_only_for_apps_that_know_them(client):
 def test_catalog_hides_friend_challenges_from_older_apps(client):
     old = client.get("/api/challenges").json()["challenges"]
     new = client.get("/api/challenges", headers=FEATURES).json()["challenges"]
-    assert len(old) == 83 and not any(c["requiresFriend"] for c in old)
+    assert len(old) == 99 and not any(c["requiresFriend"] for c in old)
     friend = [c for c in new if c["requiresFriend"]]
-    assert len(new) == 121 and len(friend) == 38
+    assert len(new) == 137 and len(friend) == 38
     assert all(c["category"] == "friends" for c in friend)
     assert client.get("/api/challenges", params={"category": "friends"}).json()["count"] == 0
     assert client.get("/api/challenges", params={"category": "friends"}, headers=FEATURES).json()["count"] == 38

@@ -17,7 +17,7 @@ import challenge_system
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 SEED_FILE = os.path.join(ROOT, "seed", "challenges_general.json")
-ALL = 83 + 38          # G1–G83 and the friend challenges F1–F38 (2.1)
+ALL = 83 + 38 + 16     # G1–G83, the friend challenges F1–F38 (2.1), then 16 more "Other" G84–G99 (2.1)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 
@@ -58,7 +58,10 @@ class TestValidation:
     def test_the_real_file_is_valid(self):
         doc, errors = challenge_system.load_seed_file(SEED_FILE, allow_friend=True)
         assert errors == [] and len(doc["challenges"]) == ALL and doc["version"] == 2
-        assert [c["key"] for c in doc["challenges"]] == [f"G{i}" for i in range(1, 84)] + [f"F{i}" for i in range(1, 39)]
+        assert [c["key"] for c in doc["challenges"]] == ([f"G{i}" for i in range(1, 84)] + [f"F{i}" for i in range(1, 39)]
+                                                         + [f"G{i}" for i in range(84, 100)])
+        added = doc["challenges"][-16:]
+        assert all(c["category"] == "other" and not c.get("requiresFriend") for c in added)
         friends = [c for c in doc["challenges"] if c.get("requiresFriend")]
         assert [c["key"] for c in friends] == [f"F{i}" for i in range(1, 39)]
         assert all(c["category"] == "friends" for c in friends)
@@ -201,13 +204,32 @@ class TestGeneralScript:
         assert _load_script("seed_challenges").main(["--confirm"]) == 2
 
     def test_a_2_0_catalog_gets_only_the_friend_challenges_added(self, db, general, capsys):
-        """Production holds G1–G83 from the version 1 file: the 2.1 run creates F1–F38 and nothing else."""
-        challenge_system.upsert_seed(db, [c for c in general["challenges"] if c["key"].startswith("G")], scope="global")
+        """A G1–G83 catalog (version 1 file): F1–F38 and G84–G99 are created, nothing updated."""
+        challenge_system.upsert_seed(db, [c for c in general["challenges"][:83]], scope="global")
         script = _load_script("seed_challenges")
         assert script.main([], db=db) == 0
         out = capsys.readouterr().out
-        assert "38 would be created: F1, F2" in out and "0 would be updated" in out and "83 unchanged" in out
+        assert "54 would be created: F1, F2" in out and "G99" in out and "83 unchanged" in out
+        assert "would be updated" not in out or "0 would be updated" in out
         assert "WARNING" not in out
+
+    def test_the_live_2_1_catalog_gets_only_the_16_new_other_challenges(self, db, general, capsys):
+        """Production holds G1–G83 + F1–F38 (2.1 seed): this run creates G84–G99 and touches nothing else."""
+        challenge_system.upsert_seed(db, general["challenges"][:121], scope="global")
+        before = {d["seedKey"]: d for d in db.challenges.find({"scope": "global"})}
+        script = _load_script("seed_challenges")
+        assert script.main([], db=db) == 0
+        out = capsys.readouterr().out
+        assert "16 would be created: " + ", ".join(f"G{i}" for i in range(84, 100)) in out
+        assert "121 unchanged" in out and "WARNING" not in out
+        assert db.challenges.count_documents({"scope": "global"}) == 121, "a dry run writes nothing"
+        assert script.main(["--confirm"], db=db) == 0
+        after = {d["seedKey"]: d for d in db.challenges.find({"scope": "global"})}
+        assert set(after) - set(before) == {f"G{i}" for i in range(84, 100)}
+        assert all(after[k] == before[k] for k in before), "existing challenges unchanged"
+        assert [after[f"G{i}"]["sortOrder"] for i in range(84, 100)] == list(range(121, 137))
+        assert {after[f"G{i}"]["category"] for i in range(84, 100)} == {"other"}
+        assert not any(after[f"G{i}"].get("requiresFriend") for i in range(84, 100))
 
 
 # ======================== FRIEND CHALLENGES IN SEED FILES (2.1) ========================

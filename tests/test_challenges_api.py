@@ -71,7 +71,7 @@ class TestCatalog:
 
     def test_lists_the_catalog_in_file_order_without_seed_keys(self, client):
         body = client.get("/api/challenges").json()
-        assert body["count"] == 83
+        assert body["count"] == 99                  # G1–G99 (friend challenges only for apps that know them)
         assert [c["title"] for c in body["challenges"][:2]] == [SEED["challenges"][0]["title"],
                                                                    SEED["challenges"][1]["title"]]
         assert "seedKey" not in set(walk(body)) and "hidden" not in body["challenges"][0]
@@ -86,7 +86,7 @@ class TestCatalog:
     def test_hidden_challenges_are_excluded(self, db, client):
         db.challenges.update_one({"seedKey": "G1"}, {"$set": {"hidden": True}})
         ids = {c["id"] for c in client.get("/api/challenges").json()["challenges"]}
-        assert catalog(db, "G1")["id"] not in ids and len(ids) == 82
+        assert catalog(db, "G1")["id"] not in ids and len(ids) == 98
 
     def test_is_added_flag(self, db, client):
         add(client, catalog(db, "G3")["id"])

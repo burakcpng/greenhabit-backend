@@ -139,6 +139,22 @@
     {"key": "F35", "category": "friends", "points": 6, "requiresFriend": true, "title": "Busking duo", "description": "Play or sing in the street for 15 minutes where it's allowed, then spend whatever you earn on ice cream."},
     {"key": "F36", "category": "friends", "points": 2, "requiresFriend": true, "title": "Recreate an old photo", "description": "Find an old photo of the two of you and recreate it with the same poses. Share them side by side."},
     {"key": "F37", "category": "friends", "points": 5, "requiresFriend": true, "title": "No-phone day together", "description": "Spend 24 hours together without phones. Emergency calls are fine."},
-    {"key": "F38", "category": "friends", "points": 5, "requiresFriend": true, "title": "Cold dip together", "description": "Go into a cold lake, river or sea together for at least 30 seconds. Never alone, only at a safe spot, and warm up right after."}
+    {"key": "F38", "category": "friends", "points": 5, "requiresFriend": true, "title": "Cold dip together", "description": "Go into a cold lake, river or sea together for at least 30 seconds. Never alone, only at a safe spot, and warm up right after."},
+    {"key": "G84", "category": "other", "points": 3, "title": "Use 5 new words in a real conversation", "description": "Learn 20 words in a language you don't speak, then use at least 5 of them in a real conversation with someone."},
+    {"key": "G85", "category": "other", "points": 3, "title": "Send a handwritten letter", "description": "Write a letter by hand to someone you care about and post it. Emails and messages don't count."},
+    {"key": "G86", "category": "other", "points": 4, "title": "Fix it instead of throwing it away", "description": "Repair something broken, like clothes, a bike or a gadget, instead of replacing it. Then use it again."},
+    {"key": "G87", "category": "other", "points": 3, "title": "Learn a party trick and show it", "description": "Learn a trick from a tutorial, like juggling, a card trick or a knot, and perform it for someone."},
+    {"key": "G88", "category": "other", "points": 3, "title": "Give away 5 things you don't use", "description": "Donate or give away 5 things you no longer use, to people or places that will use them."},
+    {"key": "G89", "category": "other", "points": 3, "title": "Teach someone a skill", "description": "Teach someone something you're good at, until they can do it themselves at least once."},
+    {"key": "G90", "category": "other", "points": 4, "title": "Keep a plant alive for 2 weeks", "description": "Plant a seed or a cutting and look after it until it's still alive and growing 2 weeks later."},
+    {"key": "G91", "category": "other", "points": 3, "title": "Make something useful from trash", "description": "Turn things you'd throw away into something you actually use, like a pen holder, a planter or a bag."},
+    {"key": "G92", "category": "other", "points": 3, "title": "Let a coin decide your afternoon", "description": "Flip a coin: heads, you go out somewhere; tails, you try something new at home. No re-flips."},
+    {"key": "G93", "category": "other", "points": 4, "title": "In bed before 23:00 for 5 nights", "description": "Go to bed before 23:00 five nights in a row. Screens off once you're in bed."},
+    {"key": "G94", "category": "other", "points": 3, "title": "Try a hobby for the first time", "description": "Spend at least an hour on a hobby you've never tried, like sketching, clay or knitting."},
+    {"key": "G95", "category": "other", "points": 4, "title": "A day with your other hand", "description": "Use only your non-dominant hand for a whole day: eating, writing, brushing your teeth. Skip anything unsafe, like knives or driving."},
+    {"key": "G96", "category": "other", "points": 5, "title": "Yes Day", "description": "For 24 hours, say yes to every reasonable suggestion. Nothing unsafe, illegal or expensive."},
+    {"key": "G97", "category": "other", "points": 4, "title": "Hide a treasure for a stranger", "description": "Hide a small gift with a kind note in a public place for a stranger to find. Nothing valuable and nothing edible."},
+    {"key": "G98", "category": "other", "points": 3, "title": "One tongue twister, 3 languages", "description": "Learn a tongue twister in 3 different languages and say each one without a mistake."},
+    {"key": "G99", "category": "other", "points": 4, "title": "10 compliments, 10 people, 1 day", "description": "Give a sincere compliment to 10 different people in one day, and not about their looks."}
   ]
 }
