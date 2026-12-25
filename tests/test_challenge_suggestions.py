@@ -53,7 +53,7 @@ class TestSuggestions:
         calm = suggest(client, category="calm_mental", limit=10).json()["challenges"]
         assert len(calm) == 10 and {c["category"] for c in calm} == {"calm_mental"}
         other = suggest(client, category="other", limit=10).json()["challenges"]
-        assert len(other) == 1                      # the catalog has one "other" challenge
+        assert len(other) == 10 and {c["category"] for c in other} == {"other"}   # 17 "other" in the catalog
 
     @pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 11}, {"category": "Energy"}])
     def test_validation(self, client, params):
@@ -87,6 +87,7 @@ class TestSuggestions:
         db.challenges.insert_one({"id": "other-team", "title": "Other", "scope": "team", "teamId": other_team, **base})
         db.challenges.insert_one({"id": "user-made", "title": "User", "scope": "user", "creatorId": stranger, **base})
         ids = {c["id"] for c in suggest(client, category="other", limit=10).json()["challenges"]}
+        ids |= {c["id"] for _ in range(30) for c in suggest(client, category="other", limit=10).json()["challenges"]}
         catalog_other = {d["id"] for d in db.challenges.find({"scope": "global", "category": "other"})}
         assert ids == {"mine-team"} | catalog_other
 
