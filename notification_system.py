@@ -133,6 +133,29 @@ async def _get_apns_client(force_new: bool = False) -> httpx.AsyncClient:
     return _apns_client
 
 
+# APNs 400 reasons that mean this token will never work for this app: drop it. The app
+# registers again on its next launch (with the right environment), so nothing is lost.
+# Retrying them only costs a request per push. (410 Unregistered/ExpiredToken: dropped too.)
+DEAD_TOKEN_REASONS = frozenset({"BadDeviceToken", "DeviceTokenNotForTopic"})
+
+
+def apns_reason(response_text: str) -> str:
+    """The `reason` of an APNs error body ({"reason": "BadDeviceToken"}), or ""."""
+    try:
+        reason = json.loads(response_text or "{}").get("reason")
+    except (ValueError, AttributeError):
+        return ""
+    return reason if isinstance(reason, str) else ""
+
+
+def remove_dead_token(db, user_id: str, token: str) -> bool:
+    """
+    Deletes this user's token record, but only while it still holds this token: a new
+    registration made while the push was on its way is kept. True when one was deleted.
+    """
+    return db.device_tokens.delete_one({"userId": user_id, "token": token}).deleted_count > 0
+
+
 async def send_push_notification(db, user_id: str, title: str, body: str, data: Dict = None):
     """Send push notification to a specific user with retry policy."""
     token_record = db.device_tokens.find_one({"userId": user_id})
@@ -204,13 +227,19 @@ async def send_push_notification(db, user_id: str, title: str, body: str, data: 
             
             # Handle specific error codes
             if response.status_code == 410:
-                # Token expired — remove from DB
-                db.device_tokens.delete_one({"token": token})
+                # Token no longer valid (Unregistered / ExpiredToken) — remove it
+                remove_dead_token(db, user_id, token)
                 print(f"🗑️ Expired token removed for {user_id}")
                 return {"success": False, "error": "DeviceTokenExpired"}
             
             if response.status_code == 400:
                 error_body = response.text
+                reason = apns_reason(error_body)
+                if reason in DEAD_TOKEN_REASONS:
+                    removed = remove_dead_token(db, user_id, token)
+                    print(f"🗑️ Push failed (400 - {reason}): token {'removed' if removed else 'already replaced'} "
+                          f"for {user_id} ({environment})")
+                    return {"success": False, "error": reason, "tokenRemoved": removed}
                 print(f"❌ Push failed (400 - BadRequest): {error_body}")
                 return {"success": False, "error": error_body}
             
