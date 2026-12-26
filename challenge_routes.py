@@ -293,6 +293,10 @@ def _completion_effects(db, background: BackgroundTasks, user_id: str, instance,
     except InvalidCompletionError as e:
         print(f"⚠️ Streak validation warning (non-blocking): {e}")
         streak_info = safe_streak_fallback(db, user_id)
+    from streak_system import milestone_push
+    push = milestone_push(db, user_id, streak_info)        # 3, 7, 30 days: for a challenge too
+    if push:
+        background.add_task(push)
     item = team_feed.on_completion(db, user_id, instance)
     if item:
         background.add_task(team_feed.completion_push(db, item["teamId"], user_id, instance.get("title", "")))

@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Query, Body, Header, Depends, Request
+from fastapi import FastAPI, APIRouter, HTTPException, Query, Body, Header, Depends, Request, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StrictBool, StrictInt
 from datetime import datetime, date, timedelta
@@ -831,6 +831,7 @@ def _reschedule_virtual_task(db, user_id: str, habit_id: str, occurrence_date: s
 def update_task(
     task_id: str,
     payload: UpdateTaskPayload,
+    background: BackgroundTasks,
     user_id: str = Depends(get_current_user) # ✅ Secure Dependency
 ):
     try:
@@ -1042,28 +1043,12 @@ def update_task(
             response["streakInfo"] = streak_info
             response["celebration"] = True  # Frontend trigger
             
-            # ✅ ULTRATHINK: Add Missing Push Notifications (Apple Guideline Compliance & UX)
-            try:
-                from notification_system import send_push_notification
-                import asyncio
-                
-                # Get current user's name for notifications
-                user_profile = db.user_profiles.find_one({"userId": user_id})
-                user_name = user_profile.get("displayName", "Someone") if user_profile else "Someone"
-                
-                # 1. SERIES NOTIFICATION: Trigger if they hit a milestone
-                current_streak = streak_info.get("currentStreak", 0)
-                milestones = [3, 7, 30]
-                if current_streak in milestones:
-                    asyncio.create_task(send_push_notification(
-                        db,
-                        user_id,
-                        "Streak Milestone! 🔥",
-                        f"Awesome! You've reached a {current_streak}-day eco streak!"
-                    ))
-
-            except Exception as push_err:
-                print(f"⚠️ Failed to queue push notification: {push_err}")
+            # Streak milestone push (3, 7, 30 days). A background task: this endpoint is a plain
+            # def, so the old asyncio.create_task had no event loop and never sent it.
+            from streak_system import milestone_push
+            push = milestone_push(db, user_id, streak_info)
+            if push:
+                background.add_task(push)
         
         return response
         
