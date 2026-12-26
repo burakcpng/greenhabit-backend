@@ -1265,6 +1265,28 @@ def update_team_challenge(db, team_id: str, actor_id: str, challenge_id: str, ch
     return db.challenges.find_one({"id": challenge_id})
 
 
+def delete_team_challenge(db, team_id: str, actor_id: str, challenge_id: str) -> Dict:
+    """
+    Delete a team challenge (who may: the same as edit/hide). It leaves the team list and the
+    members' lists where it is still active; completed copies and the points earned stay (unlike
+    hiding, which also drops completed ones from counts). Unpinned if pinned. Open friend
+    challenges on it end at their next read (friend_challenges.settle: the challenge is gone).
+    """
+    from datetime import datetime
+    _require_manager(db, team_id, actor_id)
+    challenge = db.challenges.find_one({"id": challenge_id, "scope": "team", "teamId": team_id})
+    if not challenge:
+        raise ChallengeError(404, "Team challenge not found")
+    removed = db.user_challenges.delete_many({"challengeId": challenge_id, "status": "active"}).deleted_count
+    from challenge_social import delete_challenge_social
+    delete_challenge_social(db, challenge_id)              # likes and add marks; earned points stay
+    db.teams.update_one({"id": team_id, "pinnedChallengeId": challenge_id},
+                        {"$set": {"pinnedChallengeId": None, "pinnedAt": None, "pinnedBy": None,
+                                  "updatedAt": datetime.utcnow()}})
+    db.challenges.delete_one({"id": challenge_id, "scope": "team", "teamId": team_id})
+    return {"deleted": challenge_id, "removedFromLists": removed}
+
+
 def reorder_team_challenges(db, team_id: str, actor_id: str, ordered_ids) -> List[Dict]:
     """Set the team's order from the FULL list of its challenge ids (hidden ones included)."""
     _require_manager(db, team_id, actor_id)
