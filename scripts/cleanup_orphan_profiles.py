@@ -2,12 +2,13 @@
 """
 Removes profile leftovers that have no account behind them, and extra copies of a profile.
 
-1. Orphans: a user_profiles document whose userId has no users document (the account was
-   deleted, but an older deletion path left the profile). Every request with such an id is
-   refused by the account check, but the profile still shows up in search. For each orphan
-   id this deletes its rows in the profile-side collections below.
-   Team membership or a team it created is NOT handled here: if an orphan has any, the
-   script stops (STOP line) and writes nothing.
+1. Orphans: an id that has no users document (the account was deleted) but still has a
+   user_profiles, user_privacy, follows or team_members row: an older deletion path left it,
+   or (before the 2.1 fix batch 2) opening a deleted account's profile created it again,
+   so it showed up as "Anonymous" on the leaderboard and could be followed. For each orphan
+   id this deletes its rows in the collections below, and its team memberships (the team's
+   member count drops by one for each). A team an orphan CREATED is not handled here: then
+   the script stops (STOP line) and writes nothing.
 2. Duplicates: an account with more than one user_profiles document. The copy kept is
    the one `db.user_profiles.find_one({"userId": ...})` returns: the exact query every
    server read and update uses (no sort, no userId index, so MongoDB's storage order
@@ -51,24 +52,30 @@ def _filter(fields: List[str], ids: List[str]) -> Dict:
     return {"$or": [{f: {"$in": ids}} for f in fields]}
 
 
+def _referenced_ids(db) -> set:
+    """Every user id that the rows making an account visible to others point at."""
+    ids = set(db.user_privacy.distinct("userId")) | set(db.team_members.distinct("userId"))
+    ids |= set(db.follows.distinct("followerId")) | set(db.follows.distinct("followedId"))
+    return {i for i in ids if i}
+
+
 def plan(db) -> Dict:
     """Reads only."""
     accounts = {u["userId"] for u in db.users.find({}, {"userId": 1}) if u.get("userId")}
     by_user: Dict[str, List] = {}
     for p in db.user_profiles.find({}, {"userId": 1}).sort("_id", 1):
         by_user.setdefault(p.get("userId"), []).append(p["_id"])
-    orphans = sorted((uid for uid in by_user if uid not in accounts), key=str)
+    orphans = sorted({uid for uid in set(by_user) | _referenced_ids(db) if uid and uid not in accounts}, key=str)
     duplicates = {uid: ids for uid, ids in by_user.items() if uid in accounts and len(ids) > 1}
 
     rows = {name: (db[name].count_documents(_filter(fields, orphans)) if orphans else 0)
             for name, fields in ORPHAN_ROWS}
+    rows["team_members"] = db.team_members.count_documents({"userId": {"$in": orphans}}) if orphans else 0
     stops = []
     if orphans:
-        members = db.team_members.count_documents({"userId": {"$in": orphans}})
         created = db.teams.count_documents({"creatorId": {"$in": orphans}})
-        if members or created:
-            stops.append(f"STOP: orphans are in {members} team membership(s) and created {created} team(s); "
-                         "not handled by this script.")
+        if created:
+            stops.append(f"STOP: orphans created {created} team(s); not handled by this script.")
 
     diffs = []
     for uid, ids in duplicates.items():
@@ -84,7 +91,8 @@ def plan(db) -> Dict:
 
 def describe(p: Dict) -> List[str]:
     lines = [f"{p['accounts']} accounts, {p['profiles']} profiles",
-             f"Orphan profiles (no account): {len(p['orphans'])}"]
+             f"Deleted accounts with leftovers (no account, but a profile, privacy, follow or team row): "
+             f"{len(p['orphans'])}"]
     if p["orphans"]:
         found = [f"{n} {name}" for name, n in p["orphan_rows"].items() if n]
         lines.append("  would delete: " + (", ".join(found) or "nothing"))
@@ -117,6 +125,12 @@ def apply(db, p: Dict) -> Dict:
     if p["orphans"]:
         for name, fields in ORPHAN_ROWS:
             deleted[name] = db[name].delete_many(_filter(fields, p["orphans"])).deleted_count
+        removed = 0
+        for m in db.team_members.find({"userId": {"$in": p["orphans"]}}, {"_id": 1, "teamId": 1}):
+            if db.team_members.delete_one({"_id": m["_id"]}).deleted_count:
+                db.teams.update_one({"id": m.get("teamId"), "memberCount": {"$gt": 0}}, {"$inc": {"memberCount": -1}})
+                removed += 1
+        deleted["team_members"] = removed
     extra = [i for d in p["duplicates"] for i in d["extra_ids"]]
     deleted["duplicate profiles"] = (
         db.user_profiles.delete_many({"_id": {"$in": extra}}).deleted_count if extra else 0)
