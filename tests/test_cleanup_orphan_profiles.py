@@ -38,7 +38,7 @@ def test_dry_run_writes_nothing_and_prints_no_profile_values(capsys):
     assert cleanup.main([], db=db) == 0
     out = capsys.readouterr().out
     assert db.user_profiles.count_documents({}) == 4
-    assert "Orphan profiles (no account): 1" in out
+    assert "Deleted accounts with leftovers (no account, but a profile, privacy, follow or team row): 1" in out
     assert "1 user_profiles, 1 user_privacy, 1 follows, 1 user_blocks" in out
     assert "Accounts with more than one profile: 1" in out
     assert "#1: 2 copies; keep copy 1 of 2 by age (the one the server reads), delete 1. " \
@@ -63,15 +63,39 @@ def test_confirm_removes_orphans_and_extra_copies_and_keeps_the_rest(capsys):
     # A second run finds nothing.
     assert cleanup.main([], db=db) == 0
     out = capsys.readouterr().out
-    assert "Orphan profiles (no account): 0" in out and "Accounts with more than one profile: 0" in out
+    assert "Deleted accounts with leftovers (no account, but a profile, privacy, follow or team row): 0" in out
+    assert "Accounts with more than one profile: 0" in out
 
 
-def test_orphans_in_a_team_stop_the_script_without_writing(capsys):
+def test_an_orphan_who_created_a_team_stops_the_script_without_writing(capsys):
     db = world()
-    db.team_members.insert_one({"userId": "ghost", "teamId": "t1"})
+    db.teams.insert_one({"id": "t1", "creatorId": "ghost", "memberCount": 1})
     assert cleanup.main(["--confirm"], db=db) == 1
-    assert "STOP: orphans are in 1 team membership(s)" in capsys.readouterr().out
+    assert "STOP: orphans created 1 team(s)" in capsys.readouterr().out
     assert db.user_profiles.count_documents({}) == 4
+
+
+def test_an_orphans_team_memberships_go_and_the_count_drops(capsys):
+    db = world()
+    db.teams.insert_one({"id": "t1", "creatorId": "alice", "memberCount": 2})
+    db.team_members.insert_many([{"userId": "alice", "teamId": "t1"}, {"userId": "ghost", "teamId": "t1"}])
+    assert cleanup.main(["--confirm"], db=db) == 0
+    assert "1 team_members" in capsys.readouterr().out
+    assert [m["userId"] for m in db.team_members.find()] == ["alice"]
+    assert db.teams.find_one({"id": "t1"})["memberCount"] == 1
+
+
+def test_leftovers_without_a_profile_count_too(capsys):
+    """A follow of an already deleted account (possible before 2.1 fix batch 2) and nothing else."""
+    db = mongomock.MongoClient()["follow_only"]
+    db.users.insert_one({"userId": "alice"})
+    db.user_profiles.insert_one({"userId": "alice"})
+    db.follows.insert_one({"followerId": "alice", "followedId": "gone"})
+    assert cleanup.main([], db=db) == 0
+    out = capsys.readouterr().out
+    assert "row): 1" in out and "1 follows" in out and "gone" not in out
+    assert cleanup.main(["--confirm"], db=db) == 0
+    assert db.follows.count_documents({}) == 0
 
 
 def test_nothing_to_do_on_a_clean_database(capsys):
@@ -142,6 +166,7 @@ def test_with_duplicates_the_index_is_skipped_and_logged_and_startup_goes_on(cap
 def test_get_user_profile_creates_one_profile_even_when_called_twice():
     import rewards_system
     db = mongomock.MongoClient()["create_once"]
+    db.users.insert_one({"userId": "new-user"})
     social_system.ensure_profile_unique_index(db)
     first = rewards_system.get_user_profile(db, "new-user")
     second = rewards_system.get_user_profile(db, "new-user")
@@ -154,6 +179,7 @@ def test_get_user_profile_survives_losing_the_creation_race(monkeypatch):
     import pymongo.errors
     import rewards_system
     db = mongomock.MongoClient()["race"]
+    db.users.insert_one({"userId": "racer"})
     social_system.ensure_profile_unique_index(db)
     collection_type = type(db.user_profiles)
     real_update_one = collection_type.update_one
@@ -169,3 +195,11 @@ def test_get_user_profile_survives_losing_the_creation_race(monkeypatch):
     monkeypatch.undo()
     assert profile["displayName"] == "Created by the other request"
     assert db.user_profiles.count_documents({"userId": "racer"}) == 1
+
+
+def test_get_user_profile_never_creates_one_for_a_deleted_account():
+    import rewards_system
+    db = mongomock.MongoClient()["no_account"]
+    profile = rewards_system.get_user_profile(db, "deleted-user")
+    assert profile["userId"] == "deleted-user"
+    assert db.user_profiles.count_documents({}) == 0, "it would show up as Anonymous"

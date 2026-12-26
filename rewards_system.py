@@ -86,6 +86,10 @@ def calculate_streak(db, user_id: str) -> Dict:
 def get_user_profile(db, user_id: str) -> Dict:
     """Get or create user profile with stats"""
     profile = db.user_profiles.find_one({"userId": user_id})
+    import accounts
+    if not profile and not accounts.exists(db, user_id):
+        # A deleted account: never create its profile again (it would show up as "Anonymous").
+        return {"userId": user_id, "unlockedAchievements": [], "currentStreak": 0, "longestStreak": 0}
     
     if not profile:
         streak_info = calculate_streak(db, user_id)
