@@ -190,6 +190,66 @@ class TestEditAndHide:
         assert [i["id"] for i in client.get("/api/me/challenges").json()["challenges"]] == [inst["id"]]
 
 
+# ======================== DELETE ========================
+
+class TestDelete:
+    def delete(self, client, team, challenge_id, as_role="admin"):
+        as_user(team[as_role])
+        return client.delete(f"/api/teams/{team['id']}/challenges/{challenge_id}")
+
+    def test_gone_from_the_team_and_active_lists_completed_and_points_stay(self, db, client, team):
+        tc = create(client, team, points=7).json()["challenge"]
+        as_user(team["member"])
+        done = client.post(f"/api/challenges/{tc['id']}/add").json()["instance"]
+        assert client.post(f"/api/me/challenges/{done['id']}/complete").status_code == 200
+        as_user(team["moderator"])
+        active = client.post(f"/api/challenges/{tc['id']}/add").json()["instance"]
+        before = points_ledger.total_points(db, team["member"])
+        response = self.delete(client, team, tc["id"])
+        assert response.status_code == 200
+        assert response.json() == {"success": True, "deleted": tc["id"], "removedFromLists": 1}
+        assert db.challenges.find_one({"id": tc["id"]}) is None
+        assert tc["id"] not in [c["id"] for c in listing(client, team, "owner", includeHidden=True).json()["challenges"]]
+        assert db.user_challenges.find_one({"id": active["id"]}) is None, "the active copy goes"
+        assert db.user_challenges.find_one({"id": done["id"]})["status"] == "completed", "the completed copy stays"
+        assert points_ledger.total_points(db, team["member"]) == before == 7
+        as_user(team["member"])
+        assert cs.count_completed(db, team["member"]) == 1, "still counts (hiding would drop it)"
+        mine = client.get("/api/me/challenges", params={"status": "completed"}).json()["challenges"]
+        assert [i["id"] for i in mine] == [done["id"]]
+
+    @pytest.mark.parametrize("role", ["moderator", "member", "outsider"])
+    def test_only_who_may_manage(self, db, client, team, role):
+        tc = create(client, team).json()["challenge"]
+        assert self.delete(client, team, tc["id"], role).status_code == 403
+        assert db.challenges.find_one({"id": tc["id"]}) is not None
+
+    def test_another_teams_or_a_catalog_challenge_is_404(self, db, client, team):
+        other_owner = new_user_id("o3")
+        add_profile(db, other_owner, "O3")
+        other_team = make_team(db, other_owner, "Other")
+        as_user(other_owner)
+        theirs = client.post(f"/api/teams/{other_team}/challenges", json=body()).json()["challenge"]
+        assert self.delete(client, team, theirs["id"]).status_code == 404
+        g1 = db.challenges.find_one({"seedKey": "G1"})
+        assert self.delete(client, team, g1["id"]).status_code == 404
+        assert db.challenges.find_one({"id": g1["id"]}) is not None
+        assert self.delete(client, team, "nope").status_code == 404
+
+    def test_a_pinned_one_is_unpinned_and_the_order_still_works(self, db, client, team):
+        ids = [create(client, team, title=t).json()["challenge"]["id"] for t in "ABC"]
+        cs.pin_team_challenge(db, team["id"], team["owner"], ids[1])
+        assert self.delete(client, team, ids[1]).status_code == 200
+        assert db.teams.find_one({"id": team["id"]})["pinnedChallengeId"] is None
+        as_user(team["owner"])
+        assert client.put(f"/api/teams/{team['id']}/challenges/order", json={"ids": [ids[2], ids[0]]}).status_code == 200
+
+    def test_twice_is_404(self, client, team):
+        tc = create(client, team).json()["challenge"]
+        assert self.delete(client, team, tc["id"]).status_code == 200
+        assert self.delete(client, team, tc["id"]).status_code == 404
+
+
 # ======================== REORDER ========================
 
 class TestReorder:

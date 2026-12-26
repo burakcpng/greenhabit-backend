@@ -383,6 +383,17 @@ def update_team_challenge(
     return _jsonable({"challenge": cs.public_challenge(doc, admin=True, attribution=cs.Attribution(_db(), user_id))})
 
 
+@router.delete("/teams/{team_id}/challenges/{challenge_id}")
+def delete_team_challenge(team_id: str, challenge_id: str, user_id: str = Depends(get_current_user)):
+    """Delete a team challenge: gone from the team and from active lists; completed copies and points stay."""
+    check_rate_limit(user_id, "team_challenge_manage")
+    try:
+        result = cs.delete_team_challenge(_db(), team_id, user_id, challenge_id)
+    except cs.ChallengeError as e:
+        raise _http(e)
+    return {"success": True, **result}
+
+
 class ReorderPayload(BaseModel):
     ids: list
 
