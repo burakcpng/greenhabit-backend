@@ -72,6 +72,51 @@ class TestPreferences:
         assert client.get("/api/preferences").json()["interests"] == NEW
 
     def test_interests_must_be_categories(self, client):
-        assert client.put("/api/preferences", json={"interests": ["Energy"]}).status_code == 422
+        assert client.put("/api/preferences", json={"interests": ["Gardening"]}).status_code == 422
         ok = client.put("/api/preferences", json={"interests": ["physical", "physical", "other"]})
         assert ok.status_code == 200 and ok.json()["interests"] == ["physical", "other"]
+
+
+class TestLegacyInterestNames:
+    """Accounts from before v2 can still have the old eco names saved ("Energy", "Water", ...)."""
+
+    OLD = ["Energy", "Water", "Waste", "Transport", "Food", "Digital", "Social", "Other"]
+
+    def _old_account(self, db, user_id, interests):
+        db.preferences.insert_one({"userId": user_id, "country": "🇹🇷 Turkey",
+                                   "interests": interests, "language": "en"})
+
+    def test_get_leaves_the_old_names_out_without_writing(self, client, db, user_id):
+        self._old_account(db, user_id, ["Energy", "physical", "Water", "calm_mental"])
+        assert client.get("/api/preferences").json()["interests"] == ["physical", "calm_mental"]
+        saved = db.preferences.find_one({"userId": user_id})["interests"]
+        assert saved == ["Energy", "physical", "Water", "calm_mental"], "GET writes nothing"
+
+    def test_get_with_only_old_names_gives_an_empty_list(self, client, db, user_id):
+        self._old_account(db, user_id, self.OLD)
+        body = client.get("/api/preferences").json()
+        assert body["interests"] == [] and body["country"] == "🇹🇷 Turkey"
+
+    def test_put_ignores_old_names_and_saves_the_rest(self, client, db, user_id):
+        # What the old Edit Profile sent: the invisible old names plus the new picks.
+        self._old_account(db, user_id, ["Energy", "Water"])
+        r = client.put("/api/preferences",
+                       json={"country": "🇹🇷 Turkey", "interests": ["Energy", "Water", "food_cooking", "friends"],
+                             "language": "en"})
+        assert r.status_code == 200
+        assert r.json()["interests"] == ["food_cooking", "friends"]
+        assert db.preferences.find_one({"userId": user_id})["interests"] == ["food_cooking", "friends"]
+
+    def test_put_with_only_old_names_keeps_what_is_saved(self, client, db, user_id):
+        self._old_account(db, user_id, ["Energy", "physical"])
+        r = client.put("/api/preferences", json={"interests": ["Energy", "Water"]})
+        assert r.status_code == 200 and r.json()["interests"] == ["physical"]
+        assert db.preferences.find_one({"userId": user_id})["interests"] == ["Energy", "physical"]
+
+    def test_unknown_names_that_were_never_categories_still_get_422(self, client):
+        r = client.put("/api/preferences", json={"interests": ["Energy", "Gardening"]})
+        assert r.status_code == 422 and "Gardening" in r.json()["detail"]
+
+    def test_the_new_lowercase_other_is_not_an_old_name(self, client):
+        r = client.put("/api/preferences", json={"interests": ["other"]})
+        assert r.status_code == 200 and r.json()["interests"] == ["other"]

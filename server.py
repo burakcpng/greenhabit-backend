@@ -684,6 +684,13 @@ from challenge_system import (
 _ALLOWED_TASK_CATEGORIES = set(_CHALLENGE_CATEGORY_KEYS)
 from challenge_system import CATEGORY_KEYS as _ALL_CATEGORY_KEYS
 _ALLOWED_INTERESTS = set(_ALL_CATEGORY_KEYS)          # every category, "friends" included
+# The eco categories from before v2. Accounts from then can still have them saved as interests
+# (the v2 reset left preferences alone): GET leaves them out, PUT ignores them instead of a 422.
+_LEGACY_INTERESTS = {"Energy", "Water", "Waste", "Transport", "Food", "Digital", "Social", "Other"}
+
+
+def _without_legacy_interests(interests) -> list:
+    return [i for i in (interests or []) if i not in _LEGACY_INTERESTS]
 
 
 def _validate_task_category(category: Optional[str]):
@@ -1306,6 +1313,9 @@ async def get_preferences(user_id: str = Depends(get_current_user)):
             }
             db.preferences.insert_one(prefs)
             prefs = db.preferences.find_one({"userId": user_id})
+        elif "interests" in prefs:
+            # Old names are left out of the answer only; nothing is written here.
+            prefs["interests"] = _without_legacy_interests(prefs["interests"])
         
         return sanitize_doc(prefs)
     except HTTPException:
@@ -1328,6 +1338,9 @@ async def update_preferences(
         update_data = {}
         if country:
             update_data["country"] = country
+        # Old names (an account from before v2 sending its saved list back) are ignored.
+        legacy_only = bool(interests) and not _without_legacy_interests(interests)
+        interests = _without_legacy_interests(interests)
         if interests:
             # v2: interests are challenge categories
             # 2.1: "With friends" (friends) is an interest too, though not a category for own items.
@@ -1340,6 +1353,9 @@ async def update_preferences(
             update_data["language"] = language
         
         if not update_data:
+            if legacy_only:
+                # Nothing left to save: answer with what is saved, as GET does.
+                return await get_preferences(user_id=user_id)
             raise HTTPException(status_code=400, detail="No fields to update")
         
         db.preferences.update_one(
