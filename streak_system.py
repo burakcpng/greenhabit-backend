@@ -14,7 +14,7 @@ Architecture:
 """
 
 from datetime import datetime, date, timedelta
-from typing import Dict, List, Optional, NamedTuple
+from typing import Dict, List, Optional, NamedTuple, Tuple
 from pymongo.errors import DuplicateKeyError
 import pytz
 
@@ -669,3 +669,30 @@ def migrate_existing_completions(db, user_id: str) -> int:
         print(f"🔄 Migrated {migrated} completions for user {user_id}")
 
     return migrated
+
+
+# ── Streak milestone push (2.1) ───────────────────────────────────────────────
+STREAK_PUSH_DAYS = (3, 7, 30)
+
+
+def milestone_push_text(streak_info: Optional[Dict]) -> Optional[Tuple[str, str]]:
+    """(title, body) when this completion took the streak to 3, 7 or 30 days; a second
+    completion that day (isDuplicate) sends nothing."""
+    if not streak_info or streak_info.get("isDuplicate"):
+        return None
+    days = int(streak_info.get("currentStreak") or 0)
+    if days not in STREAK_PUSH_DAYS:
+        return None
+    return f"🔥 {days}-day streak!", f"{days} days in a row. Nice work, keep it going!"
+
+
+def milestone_push(db, user_id: str, streak_info: Optional[Dict]):
+    """An async callable for BackgroundTasks, or None. For a task and a challenge alike."""
+    text = milestone_push_text(streak_info)
+    if not text:
+        return None
+    import notification_prefs as prefs
+
+    async def send():
+        await prefs.push(db, user_id, "streakMilestone", *text)
+    return send
