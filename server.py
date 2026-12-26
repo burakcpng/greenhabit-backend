@@ -17,6 +17,7 @@ from db import get_db, sanitize_doc, sanitize_docs
 from utils.text_safety import ProfanityFilter # ✅ Apple Guideline 1.2 Compliance
 from auth_system import AuthSystem, get_current_user, is_moderator # ✅ NEW Secure Auth
 import auth_system as _auth_system
+import profile_setup
 # Every authenticated request checks the account still exists and isn't banned.
 _auth_system.account_db = lambda: get_db()
 from rate_limiter import check_rate_limit, check_toggle_cooldown, check_ip_rate_limit  # ✅ Security: Rate Limiting
@@ -203,7 +204,7 @@ class LoginPayload(BaseModel):
     fullName: Optional[str] = None # From Apple (only on first login)
 
 @api.post("/auth/login")
-def login_with_apple(payload: LoginPayload):
+def login_with_apple(payload: LoginPayload, x_client_features: Optional[str] = Header(None)):
     try:
         db = get_db()
         
@@ -277,7 +278,8 @@ def login_with_apple(payload: LoginPayload):
             "success": True,
             "token": session_token,
             "userId": apple_user_id,
-            "isNewUser": user is None
+            "isNewUser": user is None,
+            "profileSetupPending": profile_setup.after_sign_in(db, apple_user_id, user is None, x_client_features),
         }
 
     except HTTPException:
@@ -293,7 +295,7 @@ class GoogleLoginPayload(BaseModel):
     fullName: Optional[str] = None  # Android may pass account.displayName
 
 @api.post("/auth/google-login")
-def login_with_google(payload: GoogleLoginPayload):
+def login_with_google(payload: GoogleLoginPayload, x_client_features: Optional[str] = Header(None)):
     """
     Android Google Sign-In. Separate from /auth/login so the Apple flow is
     untouched. Verifies the Google ID token, links by email to any existing
@@ -364,7 +366,8 @@ def login_with_google(payload: GoogleLoginPayload):
             "success": True,
             "token": session_token,
             "userId": user_id,
-            "isNewUser": is_new_user
+            "isNewUser": is_new_user,
+            "profileSetupPending": profile_setup.after_sign_in(db, user_id, is_new_user, x_client_features),
         }
 
     except HTTPException:
@@ -404,7 +407,7 @@ _ALL_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 
 
 @api.api_route("/auth/dev-login", methods=_ALL_METHODS, include_in_schema=False)
-async def dev_login(request: Request):
+async def dev_login(request: Request, x_client_features: Optional[str] = Header(None)):
     """
     Simulator-only login bypass. Skips Apple token verification.
 
@@ -477,7 +480,8 @@ async def dev_login(request: Request):
             "success": True,
             "token": session_token,
             "userId": dev_user_id,
-            "isNewUser": user is None
+            "isNewUser": user is None,
+            "profileSetupPending": profile_setup.after_sign_in(db, dev_user_id, user is None, x_client_features),
         }
 
     except HTTPException:
@@ -510,7 +514,7 @@ class EmailLoginPayload(BaseModel):
 
 
 @api.post("/auth/email-register", status_code=201)
-def email_register(payload: EmailRegisterPayload, request: Request):
+def email_register(payload: EmailRegisterPayload, request: Request, x_client_features: Optional[str] = Header(None)):
     ip = (request.client.host if request.client else "unknown")
     check_ip_rate_limit(ip, "auth_register")
 
@@ -556,11 +560,12 @@ def email_register(payload: EmailRegisterPayload, request: Request):
     )
 
     session_token = AuthSystem.create_session_token(user_id)
-    return {"success": True, "token": session_token, "userId": user_id, "isNewUser": True}
+    return {"success": True, "token": session_token, "userId": user_id, "isNewUser": True,
+            "profileSetupPending": profile_setup.after_sign_in(db, user_id, True, x_client_features)}
 
 
 @api.post("/auth/email-login")
-def email_login(payload: EmailLoginPayload, request: Request):
+def email_login(payload: EmailLoginPayload, request: Request, x_client_features: Optional[str] = Header(None)):
     ip = (request.client.host if request.client else "unknown")
     check_ip_rate_limit(ip, "auth_login")
 
@@ -587,7 +592,8 @@ def email_login(payload: EmailLoginPayload, request: Request):
 
     db.users.update_one({"userId": user["userId"]}, {"$set": {"lastLogin": datetime.utcnow()}})
     session_token = AuthSystem.create_session_token(user["userId"])
-    return {"success": True, "token": session_token, "userId": user["userId"], "isNewUser": False}
+    return {"success": True, "token": session_token, "userId": user["userId"], "isNewUser": False,
+            "profileSetupPending": profile_setup.after_sign_in(db, user["userId"], False, x_client_features)}
 
 
 # ======================== TASK ROUTES ========================
@@ -1354,6 +1360,12 @@ async def update_preferences(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to update preferences: {str(e)}")
+
+@api.post("/me/profile-setup/done")
+def profile_setup_done(user_id: str = Depends(get_current_user)):
+    """2.1: the app finished profile setup for this account (on any phone). Repeating it is fine."""
+    profile_setup.mark_done(get_db(), user_id)
+    return {"profileSetupPending": False}
 
 # v2: /ai/generate-tasks was replaced by GET /api/challenges/suggestions (challenge_routes.py).
 
