@@ -1636,6 +1636,8 @@ def _perform_full_deletion(user_id: str):
         db = get_db()
         
         print(f"🗑️ Starting full account deletion for user: {user_id}")
+        import accounts
+        accounts.mark_deleting(db, user_id)      # from now on: gone everywhere, its session refused
         
         # ── Phase 1: Primary Data ──────────────────────────────
         tasks_result = db.tasks.delete_many({"userId": user_id})
@@ -1734,6 +1736,8 @@ def _perform_full_deletion(user_id: str):
         # ── Phase 9: Identity Record (LAST) ────────────────────
         user_result = db.users.delete_one({"userId": user_id})
         print(f"  14. Deleted {user_result.deleted_count} user records")
+        swept = accounts.sweep_leftovers(db, user_id)   # anything recreated while this ran
+        print(f"  15. Swept leftovers: {swept}")
         
         print(f"✅ Full account deletion complete for: {user_id}")
         
@@ -1746,6 +1750,11 @@ def _perform_full_deletion(user_id: str):
         raise
     except Exception as e:
         print(f"❌ Account deletion failed: {e}")
+        try:
+            import accounts
+            accounts.unmark_deleting(get_db(), user_id)   # usable again, so the user can retry
+        except Exception:
+            pass
         raise HTTPException(
             status_code=500, 
             detail=f"Failed to delete account: {str(e)}"
@@ -1895,6 +1904,9 @@ def get_public_profile(
         # Moderators reviewing reports must always see the full profile so they can
         # act within the 24-hour Apple Guideline 1.2 window.  The flag is set only
         # via direct DB access — no API can grant it.
+        import accounts
+        if viewer_id != target_id and not accounts.exists(db, target_id):
+            raise HTTPException(status_code=404, detail="Profile unavailable")   # deleted: never recreated
         viewer_is_moderator = (viewer_id != target_id) and is_moderator(db, viewer_id)
 
         if not viewer_is_moderator:
@@ -1958,6 +1970,9 @@ async def follow_user_endpoint(
         if is_blocked(db, user_id, target_id):
             raise HTTPException(status_code=403, detail="Interaction not allowed due to block relationship")
         
+        import accounts
+        if not accounts.exists(db, target_id):
+            raise HTTPException(status_code=404, detail="User not found")
         # 🚫 Ban guard — cannot follow banned user
         target_user = db.users.find_one({"userId": target_id}, {"isBanned": 1})
         if target_user and target_user.get("isBanned", False):

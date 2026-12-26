@@ -413,8 +413,8 @@ def check_account(user_id: str, path: str) -> None:
     An unreachable database raises (503), never lets the request through unchecked."""
     if account_db is None:
         raise HTTPException(status_code=503, detail="Service unavailable")
-    user = account_db().users.find_one({"userId": user_id}, {"_id": 0, "isBanned": 1})
-    if user is None:           # an account without isBanned comes back as {}: it exists
+    user = account_db().users.find_one({"userId": user_id}, {"_id": 0, "isBanned": 1, "deletionStartedAt": 1})
+    if user is None or "deletionStartedAt" in user:   # gone, or being deleted (accounts.DELETING_FIELD)
         raise HTTPException(status_code=401, detail=ACCOUNT_GONE_DETAIL)
     if user.get("isBanned") and path not in BANNED_ALLOWED_PATHS:
         raise HTTPException(status_code=403, detail=ACCOUNT_SUSPENDED_DETAIL)

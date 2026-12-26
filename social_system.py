@@ -365,8 +365,7 @@ def get_social_profile(db, user_id: str, viewer_id: Optional[str] = None, as_pub
     challenges_completed = count_completed(db, user_id)
     
     # Get follower/following counts
-    follower_count = db.follows.count_documents({"followedId": user_id})
-    following_count = db.follows.count_documents({"followerId": user_id})
+    follower_count, following_count = follow_counts(db, user_id)     # existing accounts only
     
     # v2 badges: the unlocked ones ({id, unlockedAt}); the app has their details.
     badges = badge_system.public_unlocked(db, user_id)
@@ -572,6 +571,9 @@ def get_global_ranking(db, limit: int = 50, viewer_id: Optional[str] = None) -> 
     excluded_users |= {d["userId"] for d in db.user_privacy.find({"appearInLeaderboard": False}, {"userId": 1})
                        if d.get("userId")}
 
+    import accounts                      # a deleted account's leftover profile is never ranked
+    excluded_users |= accounts.gone_ids(db, [p.get("userId") for p in db.user_profiles.find({}, {"userId": 1})])
+
     totals = totals_by_user(db)
     completed = completed_counts_by_user(db)
 
@@ -710,8 +712,8 @@ async def follow_user(db, follower_id: str, followed_id: str) -> Dict:
         {"type": "new_follower", "followerId": follower_id})
     
     # Get updated counts
-    follower_count = db.follows.count_documents({"followedId": followed_id})
-    following_count = db.follows.count_documents({"followerId": follower_id})
+    follower_count = follow_counts(db, followed_id)[0]
+    following_count = follow_counts(db, follower_id)[1]
     
     return {
         "success": True,
@@ -747,8 +749,8 @@ def unfollow_user(db, follower_id: str, followed_id: str) -> Dict:
         }
     
     # Get updated counts
-    follower_count = db.follows.count_documents({"followedId": followed_id})
-    following_count = db.follows.count_documents({"followerId": follower_id})
+    follower_count = follow_counts(db, followed_id)[0]
+    following_count = follow_counts(db, follower_id)[1]
     
     return {
         "success": True,
@@ -756,6 +758,15 @@ def unfollow_user(db, follower_id: str, followed_id: str) -> Dict:
         "followerCount": follower_count,
         "followingCount": following_count
     }
+
+
+def follow_counts(db, user_id: str) -> tuple:
+    """(followers, following), counting only accounts that still exist."""
+    import accounts
+    followers = [d["followerId"] for d in db.follows.find({"followedId": user_id}, {"followerId": 1})]
+    following = [d["followedId"] for d in db.follows.find({"followerId": user_id}, {"followedId": 1})]
+    gone = accounts.gone_ids(db, followers + following)
+    return (sum(1 for uid in followers if uid not in gone), sum(1 for uid in following if uid not in gone))
 
 
 def get_followers(db, user_id: str, page: int = 1, limit: int = 20, viewer_id: Optional[str] = None) -> Dict:
@@ -772,6 +783,9 @@ def get_followers(db, user_id: str, page: int = 1, limit: int = 20, viewer_id: O
     excluded_users = list(set(blocked_users + banned_users))
     
     # Build query with blocked/banned user filter
+    import accounts
+    excluded_users = list(set(excluded_users) | accounts.gone_ids(
+        db, [d["followerId"] for d in db.follows.find({"followedId": user_id}, {"followerId": 1})]))
     query = {"followedId": user_id}
     if excluded_users:
         query["followerId"] = {"$nin": excluded_users}
@@ -801,7 +815,7 @@ def get_followers(db, user_id: str, page: int = 1, limit: int = 20, viewer_id: O
             "followedAt": follow.get("createdAt").isoformat() if follow.get("createdAt") else None
         })
     
-    total = db.follows.count_documents({"followedId": user_id})
+    total = follow_counts(db, user_id)[0]
     
     return {
         "users": users,
@@ -824,6 +838,9 @@ def get_following(db, user_id: str, page: int = 1, limit: int = 20, viewer_id: O
     excluded_users = list(set(blocked_users + banned_users))
     
     # Build query with blocked/banned user filter
+    import accounts
+    excluded_users = list(set(excluded_users) | accounts.gone_ids(
+        db, [d["followedId"] for d in db.follows.find({"followerId": user_id}, {"followedId": 1})]))
     query = {"followerId": user_id}
     if excluded_users:
         query["followedId"] = {"$nin": excluded_users}
@@ -853,7 +870,7 @@ def get_following(db, user_id: str, page: int = 1, limit: int = 20, viewer_id: O
             "followedAt": follow.get("createdAt").isoformat() if follow.get("createdAt") else None
         })
     
-    total = db.follows.count_documents({"followerId": user_id})
+    total = follow_counts(db, user_id)[1]
     
     return {
         "users": users,
@@ -997,9 +1014,14 @@ def search_users(db, query: str, limit: int = 20, exclude_user_id: Optional[str]
             {"userId": 1, "displayName": 1, "level": 1, "currentStreak": 1, "totalPoints": 1}
         ).limit(limit)
         
+        docs = list(cursor)
+        import accounts
+        gone = accounts.gone_ids(db, [d.get("userId") for d in docs])
         users = []
-        for doc in cursor:
+        for doc in docs:
             user_id = doc.get("userId")
+            if user_id in gone:
+                continue
             
             # Calculate streak if not cached
             from rewards_system import calculate_streak

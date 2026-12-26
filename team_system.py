@@ -401,10 +401,13 @@ def get_team_members(db, team_id: str) -> List[Dict]:
     from social_system import get_banned_user_ids
     banned_users = set(get_banned_user_ids(db))
     
+    members_list = list(members_cursor)
+    import accounts                         # a deleted account's leftover membership is never listed
+    gone = accounts.gone_ids(db, [m["userId"] for m in members_list])
     members = []
-    for m in members_cursor:
+    for m in members_list:
         # Skip banned users
-        if m["userId"] in banned_users:
+        if m["userId"] in banned_users or m["userId"] in gone:
             continue
         
         user_profile = db.user_profiles.find_one({"userId": m["userId"]})
