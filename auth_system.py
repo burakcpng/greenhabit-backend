@@ -153,6 +153,9 @@ class AuthSystem:
             return {
                 "sub": info["sub"],
                 "email": (info.get("email") or "").lower().strip() or None,
+                # Google sends a bool (sometimes the string "true"): only a verified email
+                # may link to an existing account or be stored.
+                "email_verified": info.get("email_verified") in (True, "true", "True"),
                 "name": info.get("name"),
             }
         except HTTPException:
