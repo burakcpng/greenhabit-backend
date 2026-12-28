@@ -20,7 +20,8 @@ import re
 from typing import Optional
 
 DEFAULT_PUBLIC_BASE_URL = "https://greenhabit-backend-eu.onrender.com"
-REDIRECT_EXEMPT_PATHS = frozenset({"/.well-known/apple-app-site-association", "/healthz"})
+REDIRECT_EXEMPT_PATHS = frozenset({"/.well-known/apple-app-site-association", "/.well-known/assetlinks.json",
+                                   "/healthz"})   # Android verifies assetlinks without following redirects
 
 _ORIGIN_RE = re.compile(r"^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 

@@ -295,7 +295,7 @@ class GoogleLoginPayload(BaseModel):
     fullName: Optional[str] = None  # Android may pass account.displayName
 
 @api.post("/auth/google-login")
-def login_with_google(payload: GoogleLoginPayload, x_client_features: Optional[str] = Header(None)):
+def login_with_google(payload: GoogleLoginPayload, request: Request, x_client_features: Optional[str] = Header(None)):
     """
     Android Google Sign-In. Separate from /auth/login so the Apple flow is
     untouched. Verifies the Google ID token, links by email to any existing
@@ -309,7 +309,9 @@ def login_with_google(payload: GoogleLoginPayload, x_client_features: Optional[s
         # 1. Verify the Google ID token (audience = GOOGLE_CLIENT_ID_WEB)
         gid = AuthSystem.verify_google_token(payload.googleToken)
         google_user_id = gid["sub"]
-        email = gid["email"]
+        # 2.1 security: an email Google hasn't verified is never used, neither to link to an
+        # existing account (that would let anyone sign into it) nor stored on a new one.
+        email = gid["email"] if gid.get("email_verified") else None
         display_name = payload.fullName or gid["name"] or "Eco Warrior"
 
         # 2. Already linked by googleUserId?
@@ -359,6 +361,9 @@ def login_with_google(payload: GoogleLoginPayload, x_client_features: Optional[s
                 {"$set": {"lastLogin": current_time}}
             )
             print(f"👋 Google login: {user_id}")
+
+        import android_app
+        android_app.remember(db, user_id, request)      # new and returning users
 
         # 5. Issue session token (same shape as Apple/email login)
         session_token = AuthSystem.create_session_token(user_id)
@@ -559,6 +564,8 @@ def email_register(payload: EmailRegisterPayload, request: Request, x_client_fea
         upsert=True
     )
 
+    import android_app
+    android_app.remember(db, user_id, request)
     session_token = AuthSystem.create_session_token(user_id)
     return {"success": True, "token": session_token, "userId": user_id, "isNewUser": True,
             "profileSetupPending": profile_setup.after_sign_in(db, user_id, True, x_client_features)}
@@ -591,6 +598,8 @@ def email_login(payload: EmailLoginPayload, request: Request, x_client_features:
         raise HTTPException(status_code=401, detail=_GENERIC_401)
 
     db.users.update_one({"userId": user["userId"]}, {"$set": {"lastLogin": datetime.utcnow()}})
+    import android_app
+    android_app.remember(db, user["userId"], request)
     session_token = AuthSystem.create_session_token(user["userId"])
     return {"success": True, "token": session_token, "userId": user["userId"], "isNewUser": False,
             "profileSetupPending": profile_setup.after_sign_in(db, user["userId"], False, x_client_features)}
@@ -3238,6 +3247,13 @@ app.include_router(challenge_router)
 
 # ======================== WEB/DEEP LINK ROUTES ========================
 from fastapi.responses import JSONResponse, HTMLResponse
+
+@app.get("/.well-known/assetlinks.json")
+def android_asset_links():
+    """Android App Links (2.1): /join/* and /user/* open the Android app (see android_app.py)."""
+    import android_app
+    return JSONResponse(content=android_app.assetlinks())
+
 
 @app.get("/.well-known/apple-app-site-association")
 async def apple_app_site_association():
