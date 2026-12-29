@@ -2453,7 +2453,7 @@ def get_team_endpoint(
         from team_system import get_team, get_team_members
         _require_team_member(db, team_id, user_id)
         
-        team = get_team(db, team_id)
+        team = get_team(db, team_id, user_id)
         if not team:
             raise HTTPException(status_code=404, detail="Team not found")
         

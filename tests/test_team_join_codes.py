@@ -84,6 +84,47 @@ class TestCodes:
         assert client.get(f"/api/teams/{team['id']}/join-code").json() == {"joinCode": code}
 
 
+class TestTeamAnswers:
+    """The team itself carries the code only for members who may manage it (it used to go to everyone)."""
+
+    @staticmethod
+    def answers(client, team, role):
+        as_user(team[role])
+        mine = client.get("/api/teams/my")
+        by_id = client.get(f"/api/teams/{team['id']}")
+        assert mine.status_code == by_id.status_code == 200
+        return mine.json()["team"], by_id.json()
+
+    @pytest.mark.parametrize("role, allowed", [("owner", True), ("admin", True), ("moderator", False), ("member", False)])
+    def test_only_allowed_roles_get_the_code(self, client, team, role, allowed):
+        code = regenerate(client, team).json()["joinCode"]
+        for answer in self.answers(client, team, role):
+            if allowed:
+                assert answer["joinCode"] == code
+            else:
+                assert not [key for key in answer if key.startswith("joinCode")]
+                assert code not in str(answer)
+
+    def test_follows_the_setting(self, client, team):
+        code = regenerate(client, team).json()["joinCode"]
+        as_user(team["owner"])
+        client.patch(f"/api/teams/{team['id']}/settings", json={"whoCanManageJoinCode": "moderator"})
+        assert [a["joinCode"] for a in self.answers(client, team, "moderator")] == [code, code]
+        assert not any("joinCode" in a for a in self.answers(client, team, "member"))
+        as_user(team["owner"])
+        client.patch(f"/api/teams/{team['id']}/settings", json={"whoCanManageJoinCode": "creator"})
+        assert not any("joinCode" in a for a in self.answers(client, team, "admin"))
+        assert [a["joinCode"] for a in self.answers(client, team, "owner")] == [code, code]
+
+    def test_everything_else_in_the_answer_stays(self, client, team):
+        regenerate(client, team)
+        owner, owner_by_id = self.answers(client, team, "owner")
+        member, member_by_id = self.answers(client, team, "member")
+        hidden = {key for key in owner if key.startswith("joinCode")}
+        assert set(owner) - hidden == set(member)
+        assert set(owner_by_id) - hidden == set(member_by_id)
+
+
 class TestJoining:
     def test_join_as_member(self, db, client, team):
         code = regenerate(client, team).json()["joinCode"]

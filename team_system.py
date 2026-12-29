@@ -203,11 +203,19 @@ def create_team(db, creator_id: str, team_name: str, description: str = "", icon
     }
 
 
-def get_team(db, team_id: str) -> Optional[Dict]:
-    """Get team by ID"""
+def without_join_code(team: Dict) -> Dict:
+    """The team for someone who may not manage the join code: no code, and not when it changed."""
+    return {key: value for key, value in team.items() if not key.startswith("joinCode")}
+
+
+def get_team(db, team_id: str, viewer_id: str) -> Optional[Dict]:
+    """The team as this member may see it (the join code only with manage_join_code)."""
     team = db.teams.find_one({"id": team_id})
-    if team:
-        team = sanitize_team_doc(team)
+    if not team:
+        return None
+    team = sanitize_team_doc(team)
+    if not PermissionManager.can_perform(db, team_id, viewer_id, "manage_join_code"):
+        team = without_join_code(team)
     return team
 
 
@@ -227,6 +235,8 @@ def get_my_team(db, user_id: str) -> Optional[Dict]:
         team["creatorName"] = creator_profile.get("displayName", "Anonymous")
     
     team = sanitize_team_doc(team)
+    if not PermissionManager.can_perform(db, team["id"], user_id, "manage_join_code"):
+        team = without_join_code(team)
     team["myRole"] = membership["role"]
     
     # Include team settings for client-side permission gating
