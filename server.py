@@ -20,6 +20,7 @@ import auth_system as _auth_system
 import profile_setup
 # Every authenticated request checks the account still exists and isn't banned.
 _auth_system.account_db = lambda: get_db()
+from client_ip import client_ip
 from rate_limiter import check_rate_limit, check_toggle_cooldown, check_ip_rate_limit  # ✅ Security: Rate Limiting
 
 app = FastAPI(
@@ -520,8 +521,7 @@ class EmailLoginPayload(BaseModel):
 
 @api.post("/auth/email-register", status_code=201)
 def email_register(payload: EmailRegisterPayload, request: Request, x_client_features: Optional[str] = Header(None)):
-    ip = (request.client.host if request.client else "unknown")
-    check_ip_rate_limit(ip, "auth_register")
+    check_ip_rate_limit(client_ip(request), "auth_register")
 
     email = _sanitize(payload.email.lower().strip())
     username = _sanitize(payload.username.strip())
@@ -573,10 +573,11 @@ def email_register(payload: EmailRegisterPayload, request: Request, x_client_fea
 
 @api.post("/auth/email-login")
 def email_login(payload: EmailLoginPayload, request: Request, x_client_features: Optional[str] = Header(None)):
-    ip = (request.client.host if request.client else "unknown")
+    ip = client_ip(request)
     check_ip_rate_limit(ip, "auth_login")
 
     email = _sanitize(payload.email.lower().strip())
+    check_ip_rate_limit(f"{ip}|{email}", "auth_login_account")
     db = get_db()
     user = db.users.find_one({"email": email, "auth_type": "email"})
 

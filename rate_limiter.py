@@ -13,10 +13,17 @@ import threading
 
 # ======================== CONFIGURATION ========================
 
+_AUTH_BUSY = "Too many attempts from this network. Please wait a few minutes and try again."
+
 RATE_LIMITS = {
     # Action: {"requests": max_requests, "window_seconds": time_window}
-    "auth_login":    {"requests": 5,  "window_seconds": 60},       # 5 login attempts/min per IP
-    "auth_register": {"requests": 5,  "window_seconds": 60},       # 5 register attempts/min per IP
+    # Signing in, per address (client_ip.py): a group of 20 on one Wi-Fi, each with a few tries.
+    # Each server process counts for itself, so with 2 gunicorn workers up to twice as much gets through.
+    "auth_login":    {"requests": 60, "window_seconds": 300, "message": _AUTH_BUSY},
+    "auth_register": {"requests": 60, "window_seconds": 600, "message": _AUTH_BUSY},
+    # One account from one address: guessing a password.
+    "auth_login_account": {"requests": 10, "window_seconds": 300,
+                           "message": "Too many login attempts for this account. Please wait 5 minutes and try again."},
     "task_complete": {"requests": 30, "window_seconds": 60},      # 30 completions/min
     "task_create": {"requests": 20, "window_seconds": 3600},      # 20 tasks/hour
     "habit_create": {"requests": 50, "window_seconds": 3600},     # 50 habits/hour (v1.5): above the 30-habit cap
@@ -110,7 +117,7 @@ class RateLimiter:
                 retry_after = window_seconds
                 raise HTTPException(
                     status_code=429,
-                    detail=f"Rate limit exceeded for {action}. Try again later.",
+                    detail=limit_config.get("message") or f"Rate limit exceeded for {action}. Try again later.",
                     headers={"Retry-After": str(retry_after)}
                 )
             
