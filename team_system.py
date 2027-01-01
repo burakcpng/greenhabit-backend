@@ -213,6 +213,7 @@ def notify_invited(db, team_id: str, inviter_id: str, invitee_ids: List[str]):
     person and team (declined and invited again), and never between people who blocked each other.
     """
     import notification_prefs
+    import notification_system
 
     async def send():
         try:
@@ -226,6 +227,7 @@ def notify_invited(db, team_id: str, inviter_id: str, invitee_ids: List[str]):
         body = f"{inviter.get('displayName') or 'Someone'} invited you to join {team.get('name') or 'their team'}."
         for invitee_id in invitee_ids:
             if invitee_id in blocked:
+                notification_system.log_push(f"🔕 Push not sent (teamInvitations) to {invitee_id}: blocked")
                 continue
             await notification_prefs.push(
                 db, invitee_id, "teamInvitations", "Team invitation", body,

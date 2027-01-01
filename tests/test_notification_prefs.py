@@ -302,3 +302,27 @@ def test_friends_chosen_when_creating_a_team_are_told(world):
     team_id = response.json()["team"]["id"]
     assert world["pushes"] == [(other, "Team invitation", "Fan invited you to join Mill crew.",
                                 {"type": "team_invitation", "teamId": team_id})], "not the member of another team"
+
+
+def test_an_invitation_that_reached_nobody_does_not_use_up_the_daily_push(world, monkeypatch):
+    """No device token when first invited: inviting again the same day sends it."""
+    answers = [{"success": False, "message": "User has no registered device"}, {"success": True}, {"success": True}]
+    sent = []
+
+    async def apple(_db, user_id, title, body, data=None):
+        sent.append(user_id)
+        return answers[len(sent) - 1]
+    monkeypatch.setattr(notification_system, "send_push_notification", apple)
+    invite(world)
+    decline(world)
+    invite(world)
+    assert sent == [world["fan"]] * 2
+    decline(world)
+    invite(world)
+    assert len(sent) == 2, "delivered once today: no more"
+
+
+def test_the_log_says_why_an_invitation_push_was_not_sent(world, capsys):
+    settings(world, "fan", teamInvitations=False)
+    invite(world)
+    assert f"(teamInvitations) to {world['fan']}: switched off or team muted" in capsys.readouterr().out
