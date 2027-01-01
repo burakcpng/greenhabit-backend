@@ -67,7 +67,7 @@ def team_challenge(world, who="admin", title="Clean the park"):
 def test_everything_is_on_until_turned_off(world):
     assert settings(world, "member").json() == {"newFollowers": True, "challengeSharing": True, "likesAndAdds": True,
         "teamNewChallenge": True, "teamSuggestionAccepted": True, "teamCompletions": True,
-        "teamWeeklySummary": True, "friendChallenges": True}
+        "teamWeeklySummary": True, "teamInvitations": True, "friendChallenges": True}
 
 
 def test_turning_one_off_keeps_the_others(world):
@@ -75,7 +75,7 @@ def test_turning_one_off_keeps_the_others(world):
     assert response.status_code == 200
     assert response.json() == {**{"newFollowers": True, "challengeSharing": True, "likesAndAdds": True,
         "teamNewChallenge": True, "teamSuggestionAccepted": True, "teamCompletions": True,
-        "teamWeeklySummary": True, "friendChallenges": True}, "teamCompletions": False}
+        "teamWeeklySummary": True, "teamInvitations": True, "friendChallenges": True}, "teamCompletions": False}
     assert settings(world, "member").json()["teamCompletions"] is False
     assert settings(world, "admin").json()["teamCompletions"] is True, "per account"
 
@@ -223,3 +223,82 @@ def test_account_deletion_removes_the_settings(world):
     settings(world, "member", teamCompletions=False)
     prefs.delete_user(world["db"], world["member"])
     assert world["db"].notification_prefs.count_documents({}) == 0
+
+
+# ======================== TEAM INVITATIONS (2.1) ========================
+
+def invite(world, who="admin", to="fan"):
+    as_user(world[who])
+    return world["client"].post(f"/api/teams/{world['team']}/invite", json={"userId": world[to]})
+
+
+def decline(world, who="fan"):
+    as_user(world[who])
+    invitation = world["client"].get("/api/teams/invitations/incoming").json()["invitations"][0]
+    assert world["client"].patch(f"/api/teams/invitations/{invitation['id']}/reject").status_code == 200
+
+
+def test_an_invitation_is_pushed_to_the_person_invited(world):
+    response = invite(world)
+    assert response.status_code == 200
+    assert set(response.json()) == {"success", "message", "invitationId"}, "the answer is as before"
+    assert world["pushes"] == [(world["fan"], "Team invitation", "Admin invited you to join Kapr.",
+                                {"type": "team_invitation", "teamId": world["team"]})]
+
+
+def test_a_refused_invitation_pushes_nothing(world):
+    assert invite(world, to="member").status_code == 400, "already in a team"
+    invite(world)
+    assert invite(world).status_code == 400, "already invited"
+    assert len(world["pushes"]) == 1
+
+
+def test_declined_and_invited_again_is_one_push_a_day(world):
+    invite(world)
+    decline(world)
+    assert invite(world).status_code == 200, "the invitation is there"
+    assert len(world["pushes"]) == 1
+    world["db"].push_throttle.update_many({}, {"$set": {"at": datetime.utcnow() - timedelta(days=2)}})
+    decline(world)
+    invite(world)
+    assert len(world["pushes"]) == 2
+
+
+def test_the_invitations_switch_and_muting_the_team(world):
+    settings(world, "fan", teamInvitations=False)
+    assert invite(world).status_code == 200
+    assert world["pushes"] == []
+    settings(world, "fan", teamInvitations=True)
+    prefs.set_muted(world["db"], world["fan"], world["team"], True)
+    decline(world)
+    invite(world)
+    assert world["pushes"] == []
+
+
+@pytest.mark.parametrize("blocker, blocked", [("fan", "admin"), ("admin", "fan")])
+def test_no_push_between_people_who_blocked_each_other(world, blocker, blocked):
+    import block_system
+    block_system.block_user(world["db"], world[blocker], world[blocked])
+    invite(world)
+    assert world["pushes"] == []
+
+
+def test_a_failed_push_keeps_the_invitation(world, monkeypatch):
+    async def broken(*args, **kwargs):
+        raise RuntimeError("APNs is down")
+    monkeypatch.setattr(notification_system, "send_push_notification", broken)
+    assert invite(world).status_code == 200
+    assert world["db"].team_invitations.count_documents({"inviteeId": world["fan"], "status": "pending"}) == 1
+
+
+def test_friends_chosen_when_creating_a_team_are_told(world):
+    other = new_user_id("other")
+    add_profile(world["db"], other, "Other")
+    as_user(world["fan"])
+    response = world["client"].post("/api/teams", json={
+        "name": "Mill crew", "invitedUserIds": [other, world["member"], world["fan"]]})
+    assert response.status_code == 200, response.json()
+    assert set(response.json()) == {"team", "members"}, "the answer is as before"
+    team_id = response.json()["team"]["id"]
+    assert world["pushes"] == [(other, "Team invitation", "Fan invited you to join Mill crew.",
+                                {"type": "team_invitation", "teamId": team_id})], "not the member of another team"

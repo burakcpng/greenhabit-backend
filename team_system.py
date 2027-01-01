@@ -187,20 +187,52 @@ def create_team(db, creator_id: str, team_name: str, description: str = "", icon
     badge_system.safe_check(db, creator_id)                    # "Team Player"
 
     # Send invitations to selected friends
-    invitations_sent = 0
+    invited = []
     if invited_user_ids:
         for user_id in invited_user_ids:
             if user_id != creator_id:
                 result = invite_to_team(db, team_id, creator_id, user_id)
                 if result["success"]:
-                    invitations_sent += 1
+                    invited.append(user_id.strip())
     
     return {
         "success": True,
         "message": "Team created successfully",
         "teamId": team_id,
-        "invitationsSent": invitations_sent
+        "invitationsSent": len(invited),
+        "invitedUserIds": invited
     }
+
+
+INVITE_PUSH_EVERY_SECONDS = 86400
+
+
+def notify_invited(db, team_id: str, inviter_id: str, invitee_ids: List[str]):
+    """
+    An async callable for BackgroundTasks: tells each person just invited. At most once a day per
+    person and team (declined and invited again), and never between people who blocked each other.
+    """
+    import notification_prefs
+
+    async def send():
+        try:
+            from block_system import get_all_blocked_ids
+            team = db.teams.find_one({"id": team_id}, {"name": 1}) or {}
+            inviter = db.user_profiles.find_one({"userId": inviter_id}, {"displayName": 1}) or {}
+            blocked = set(get_all_blocked_ids(db, inviter_id))
+        except Exception as error:             # the invitation itself is already saved
+            print(f"⚠️ Push (teamInvitations) failed: {type(error).__name__}")
+            return
+        body = f"{inviter.get('displayName') or 'Someone'} invited you to join {team.get('name') or 'their team'}."
+        for invitee_id in invitee_ids:
+            if invitee_id in blocked:
+                continue
+            await notification_prefs.push(
+                db, invitee_id, "teamInvitations", "Team invitation", body,
+                {"type": "team_invitation", "teamId": team_id},
+                throttle_key=f"team_invitation:{team_id}:{invitee_id}", throttle_seconds=INVITE_PUSH_EVERY_SECONDS,
+                team_id=team_id)
+    return send
 
 
 def without_join_code(team: Dict) -> Dict:
