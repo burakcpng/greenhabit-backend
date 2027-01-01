@@ -188,14 +188,29 @@ async def send_push_notification(db, user_id: str, title: str, body: str, data: 
     return next((r for r in results if r["success"]), results[0])
 
 
+async def _send_to_android(db, user_id: str, token: str, what: str, title: str, body: str, data: Dict = None) -> Dict:
+    import fcm
+    result = await fcm.send(token, title, body, data)
+    if result["success"]:
+        log_push(f"✅ Push sent {what} via FCM")
+        return {"success": True}
+    if result["dead"]:
+        removed = remove_dead_token(db, user_id, token)
+        log_push(f"🗑️ Push failed {what} (FCM {result['error']}): token {'removed' if removed else 'already replaced'}")
+    elif result["error"] == "NotConfigured":
+        log_push(f"📭 Push not sent {what}: Android pushes are not set up (FCM_SERVICE_ACCOUNT_JSON)")
+    else:
+        log_push(f"❌ Push failed {what} (FCM {result['error']})")
+    return {"success": False, "error": result["error"]}
+
+
 async def _send_to_device(db, user_id: str, token_record: Dict, kind: str, title: str, body: str, data: Dict = None) -> Dict:
     """One device, with retry policy. Never raises for a refused or failed push."""
     token = token_record["token"]
     environment = token_record.get("environment", "production")
     what = f"({kind}) to {user_id}, token {token_tail(token)}"
     if token_record.get("platform") == "android":
-        log_push(f"📭 Push not sent {what}: Android pushes are not set up yet")
-        return {"success": False, "error": "AndroidNotSupported"}
+        return await _send_to_android(db, user_id, token, what, title, body, data)
     
     # Build payload — protect aps from being overwritten
     payload = {
