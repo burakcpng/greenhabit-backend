@@ -1450,6 +1450,13 @@ def startup_event():
         except Exception as challenge_idx_err:
             print(f"❌ Challenge index creation failed: {challenge_idx_err}")
 
+        # One record per device. On its own, so a failure can't skip the other steps.
+        try:
+            import notification_system
+            notification_system.ensure_indexes(db)
+        except Exception as device_idx_err:
+            print(f"❌ Device token index creation failed: {type(device_idx_err).__name__}")
+
         # 2.1 photos: R2 (EU) on or off, never a key in the log
         try:
             import photo_storage
@@ -2997,6 +3004,20 @@ def register_token_endpoint(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to register token: {str(e)}")
+
+
+class DeviceTokenRemovalPayload(BaseModel):
+    token: str
+
+
+@api.post("/notifications/unregister-token")
+def unregister_token_endpoint(
+    payload: DeviceTokenRemovalPayload,
+    user_id: str = Depends(get_current_user)
+):
+    """Signing out: no more pushes for this account on this device. Fine when it's already gone."""
+    from notification_system import unregister_device_token
+    return unregister_device_token(get_db(), user_id, payload.token)
 
 
 # ======================== TELEGRAM WEBHOOK (Moderation) ========================
