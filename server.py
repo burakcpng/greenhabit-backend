@@ -2389,12 +2389,13 @@ class ShareTaskToTeamPayload(BaseModel):
 @api.post("/teams")
 def create_team_endpoint(
     payload: CreateTeamPayload,
+    background: BackgroundTasks,
     user_id: str = Depends(get_current_user)
 ):
     """Create a new team"""
     try:
         db = get_db()
-        from team_system import create_team, get_my_team, get_team_members
+        from team_system import create_team, get_my_team, get_team_members, notify_invited
         
         # ✅ Apple Guideline 1.2: Content Safety Check
         try:
@@ -2407,6 +2408,9 @@ def create_team_endpoint(
         if not result["success"]:
             raise HTTPException(status_code=400, detail=result["message"])
         
+        if result.get("invitedUserIds"):
+            background.add_task(notify_invited(db, result["teamId"], user_id, result["invitedUserIds"]))
+
         # Return full team response for iOS decoding (TeamResponse expects {team, members})
         team = get_my_team(db, user_id)
         members = get_team_members(db, result["teamId"]) if result.get("teamId") else []
@@ -2574,18 +2578,20 @@ def update_member_permissions_endpoint(
 def invite_to_team_endpoint(
     team_id: str,
     payload: InviteToTeamPayload,
+    background: BackgroundTasks,
     user_id: str = Depends(get_current_user)
 ):
     """Invite user to team (creator only)"""
     try:
         db = get_db()
-        from team_system import invite_to_team
+        from team_system import invite_to_team, notify_invited
         
         result = invite_to_team(db, team_id, user_id, payload.userId)
         
         if not result["success"]:
             raise HTTPException(status_code=400, detail=result["message"])
         
+        background.add_task(notify_invited(db, team_id, user_id, [payload.userId.strip()]))
         return result
     except HTTPException:
         raise

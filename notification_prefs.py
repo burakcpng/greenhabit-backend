@@ -10,6 +10,7 @@ a server push).
   teamSuggestionAccepted  my suggestion was added to the team
   teamCompletions         a teammate completed a challenge
   teamWeeklySummary       the weekly team summary
+  teamInvitations         someone invited me to their team (2.1)
   friendChallenges        friend challenges (2.1): an invitation, accepted, please confirm, confirmed
 
 All are on until turned off. The old single "teamUpdates" switch became
@@ -28,8 +29,8 @@ from typing import Dict, Iterable, List, Optional
 
 KINDS = ("newFollowers", "challengeSharing", "likesAndAdds",
          "teamNewChallenge", "teamSuggestionAccepted", "teamCompletions", "teamWeeklySummary",
-         "friendChallenges")
-TEAM_KINDS = ("teamNewChallenge", "teamSuggestionAccepted", "teamCompletions", "teamWeeklySummary")
+         "teamInvitations", "friendChallenges")
+TEAM_KINDS = ("teamNewChallenge", "teamSuggestionAccepted", "teamCompletions", "teamWeeklySummary", "teamInvitations")
 LEGACY = {"teamUpdates": ("teamNewChallenge", "teamSuggestionAccepted")}
 THROTTLE_TTL_SECONDS = 2 * 86400
 
