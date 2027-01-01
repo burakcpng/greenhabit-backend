@@ -115,3 +115,28 @@ def test_apns_reason_reads_only_a_string_reason():
     assert ns.apns_reason("[]") == ""
     assert ns.apns_reason("") == ""
     assert ns.apns_reason("<html>") == ""
+
+
+# ======================== LOG LINES ========================
+
+def test_the_log_names_the_push_and_only_the_end_of_the_token(push, monkeypatch, capsys):
+    db, run = push
+    db.device_tokens.update_one({"userId": "u1"}, {"$set": {"token": "f" * 58 + "abc123"}})
+    for response in (FakeResponse(200), FakeResponse(400, {"reason": "BadTopic"}), FakeResponse(410)):
+        run(response)
+        line = capsys.readouterr().out
+        assert "(no type) to u1, token …abc123" in line
+        assert "fffabc123" not in line
+
+
+def test_the_log_says_the_type_and_when_there_is_no_token(capsys):
+    result = asyncio.run(ns.send_push_notification(new_db(), "u9", "T", "B", {"type": "team_invitation"}))
+    assert result["success"] is False
+    assert "(team_invitation) to u9: no device token registered" in capsys.readouterr().out
+
+
+def test_push_log_lines_are_written_at_once(monkeypatch):
+    calls = []
+    monkeypatch.setattr("builtins.print", lambda *args, **kwargs: calls.append(kwargs))
+    ns.log_push("x")
+    assert calls == [{"flush": True}]

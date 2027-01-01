@@ -126,6 +126,11 @@ def take_throttle(db, key: str, seconds: int, now: Optional[datetime] = None) ->
         return False
 
 
+def release_throttle(db, key: str) -> None:
+    """The push was not delivered: it must not use up the time until the next one."""
+    db.push_throttle.delete_one({"key": key})
+
+
 def delete_user(db, user_id: str) -> None:
     db.notification_prefs.delete_many({"userId": user_id})
 
@@ -133,17 +138,33 @@ def delete_user(db, user_id: str) -> None:
 async def push(db, user_id: str, kind: str, title: str, body: str, data: Optional[Dict] = None,
                *, throttle_key: Optional[str] = None, throttle_seconds: int = 0,
                team_id: Optional[str] = None) -> bool:
-    """Sends unless the switch is off, the team is muted or the throttle says it was just sent. Never raises."""
+    """Sends unless the switch is off, the team is muted or the throttle says it was just sent. Never raises.
+    A push that did not reach Apple (no device token, Apple refused it) does not count for the throttle."""
+    import notification_system
+    log = notification_system.log_push
+    throttled = bool(throttle_key) and throttle_seconds > 0
+    taken = False
     try:
         if not allows(db, user_id, kind, team_id):
+            log(f"🔕 Push not sent ({kind}) to {user_id}: switched off or team muted")
             return False
-        if throttle_key and throttle_seconds > 0 and not take_throttle(db, throttle_key, throttle_seconds):
+        if throttled and not take_throttle(db, throttle_key, throttle_seconds):
+            log(f"🔕 Push not sent ({kind}) to {user_id}: one was sent recently")
             return False
-        import notification_system
-        await notification_system.send_push_notification(db, user_id, title, body, data)
+        taken = throttled
+        result = await notification_system.send_push_notification(db, user_id, title, body, data)
+        if isinstance(result, dict) and result.get("success") is False:
+            if taken:
+                release_throttle(db, throttle_key)
+            return False
         return True
     except Exception as error:                 # a failed push never fails the request
-        print(f"⚠️ Push ({kind}) failed: {type(error).__name__}")
+        log(f"⚠️ Push ({kind}) failed: {type(error).__name__}")
+        if taken:
+            try:
+                release_throttle(db, throttle_key)
+            except Exception:
+                pass
         return False
 
 

@@ -156,15 +156,27 @@ def remove_dead_token(db, user_id: str, token: str) -> bool:
     return db.device_tokens.delete_one({"userId": user_id, "token": token}).deleted_count > 0
 
 
+def log_push(line: str) -> None:
+    """Written at once: without flush a line waits until the next request is logged (the process's output is a pipe on Render)."""
+    print(line, flush=True)
+
+
+def token_tail(token) -> str:
+    """The last 6 characters: enough to tell devices apart, never the whole token."""
+    return f"…{str(token)[-6:]}"
+
+
 async def send_push_notification(db, user_id: str, title: str, body: str, data: Dict = None):
     """Send push notification to a specific user with retry policy."""
+    kind = (data or {}).get("type") or "no type"
     token_record = db.device_tokens.find_one({"userId": user_id})
     if not token_record:
-        print(f"No token found for user {user_id}")
+        log_push(f"📭 Push not sent ({kind}) to {user_id}: no device token registered")
         return {"success": False, "message": "User has no registered device"}
     
     token = token_record["token"]
     environment = token_record.get("environment", "production")
+    what = f"({kind}) to {user_id}, token {token_tail(token)}"
     
     # Build payload — protect aps from being overwritten
     payload = {
@@ -197,7 +209,7 @@ async def send_push_notification(db, user_id: str, title: str, body: str, data: 
     try:
         jwt_token = _generate_jwt_token()
     except (FileNotFoundError, ValueError) as e:
-        print(f"❌ APNs JWT generation failed: {e}")
+        log_push(f"❌ Push not sent {what}: APNs JWT generation failed: {e}")
         return {"success": False, "error": str(e)}
     
     # Headers with proper expiration and priority
@@ -222,14 +234,14 @@ async def send_push_notification(db, user_id: str, title: str, body: str, data: 
             response = await client.post(url, json=payload, headers=headers)
             
             if response.status_code == 200:
-                print(f"✅ Push sent to {user_id} via {apns_host}")
+                log_push(f"✅ Push sent {what} via {apns_host}")
                 return {"success": True, "apns_id": response.headers.get("apns-id")}
             
             # Handle specific error codes
             if response.status_code == 410:
                 # Token no longer valid (Unregistered / ExpiredToken) — remove it
                 remove_dead_token(db, user_id, token)
-                print(f"🗑️ Expired token removed for {user_id}")
+                log_push(f"🗑️ Push failed {what} (410): expired token removed")
                 return {"success": False, "error": "DeviceTokenExpired"}
             
             if response.status_code == 400:
@@ -237,10 +249,10 @@ async def send_push_notification(db, user_id: str, title: str, body: str, data: 
                 reason = apns_reason(error_body)
                 if reason in DEAD_TOKEN_REASONS:
                     removed = remove_dead_token(db, user_id, token)
-                    print(f"🗑️ Push failed (400 - {reason}): token {'removed' if removed else 'already replaced'} "
-                          f"for {user_id} ({environment})")
+                    log_push(f"🗑️ Push failed {what} (400 - {reason}, {environment}): "
+                             f"token {'removed' if removed else 'already replaced'}")
                     return {"success": False, "error": reason, "tokenRemoved": removed}
-                print(f"❌ Push failed (400 - BadRequest): {error_body}")
+                log_push(f"❌ Push failed {what} (400 - BadRequest): {error_body}")
                 return {"success": False, "error": error_body}
             
             if response.status_code == 403:
@@ -250,33 +262,34 @@ async def send_push_notification(db, user_id: str, title: str, body: str, data: 
                 _cached_jwt = None
                 _cached_jwt_time = 0
                 error_body = response.text
-                print(f"❌ Push failed (403 - Forbidden): {error_body}")
+                log_push(f"❌ Push failed {what} (403 - Forbidden): {error_body}")
                 return {"success": False, "error": error_body}
             
             if response.status_code in (429, 500, 503):
                 # Retryable errors
-                print(f"⚠️ Push attempt {attempt + 1}/{max_retries} failed ({response.status_code}) via {apns_host}")
+                log_push(f"⚠️ Push attempt {attempt + 1}/{max_retries} failed {what} ({response.status_code}) via {apns_host}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(2 ** attempt)  # 1s, 2s, 4s
                     continue
                 break # Exhausted retries
             
             # Other unexpected status
-            print(f"❌ Push failed ({response.status_code}): {response.text}")
+            log_push(f"❌ Push failed {what} ({response.status_code}): {response.text}")
             return {"success": False, "error": response.text}
             
         except (httpx.TransportError, httpx.ReadError) as e:
-            print(f"⚠️ Transport error on attempt {attempt + 1}: {e}")
+            log_push(f"⚠️ Push attempt {attempt + 1}/{max_retries} failed {what}: {type(e).__name__}")
             await _get_apns_client(force_new=True)  # Destroy dead socket
             if attempt < max_retries - 1:
                 await asyncio.sleep(2 ** attempt)
                 continue
             break
         except Exception as e:
-            print(f"⚠️ Push delivery error (attempt {attempt + 1}/{max_retries}) via {apns_host}: {e}")
+            log_push(f"⚠️ Push attempt {attempt + 1}/{max_retries} failed {what} via {apns_host}: {type(e).__name__}")
             if attempt < max_retries - 1:
                 await asyncio.sleep(2 ** attempt)
                 continue
             break
             
+    log_push(f"❌ Push not delivered {what}: every attempt failed")
     return {"success": False, "error": "Exhausted all retries for APNs push"}
