@@ -102,12 +102,13 @@ def test_no_device_got_it_is_a_failure(db, apple):
     assert push(db)["success"] is False
 
 
-def test_an_android_device_is_kept_but_never_sent_to_apple(db, apple, capsys):
+def test_an_android_device_is_kept_but_never_sent_to_apple(db, apple, capsys, monkeypatch):
+    monkeypatch.delenv("FCM_SERVICE_ACCOUNT_JSON", raising=False)
     ns.register_device_token(db, "u1", "pixel", platform="android")
     assert push(db)["success"] is False
     assert apple.got == []
     assert tokens(db) == ["pixel"]
-    assert "Android pushes are not set up yet" in capsys.readouterr().out
+    assert "Android pushes are not set up" in capsys.readouterr().out
 
 
 def test_a_record_from_before_keeps_working(db, apple):

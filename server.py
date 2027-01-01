@@ -1467,6 +1467,8 @@ def startup_event():
         # ✅ APNs: Validate push notification configuration
         from notification_system import validate_apns_config
         validate_apns_config()
+        import fcm
+        print(fcm.describe())
     except Exception as e:
         print(f"❌ Database connection failed: {e}")
 
