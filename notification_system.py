@@ -44,38 +44,49 @@ def validate_apns_config():
         print(f"✅ APNs configured: host={APNS_HOST}, team={TEAM_ID}, key={KEY_ID}")
 
 
+# ======================== DEVICES ========================
+# One record per device token, so an account gets its pushes on every phone it is signed in on.
+# (Before, one record per account: the last device to register won.) Records from before look
+# the same and keep working. A token belongs to one account: the one signed in there last.
+
+PLATFORMS = ("ios", "android")
+ENVIRONMENTS = ("production", "sandbox")
+MAX_TOKEN_LENGTH = 4096
+MAX_DEVICES_PER_USER = 10          # the ones that registered last
+
+
+def ensure_indexes(db) -> None:
+    db.device_tokens.create_index([("userId", 1)])
+    db.device_tokens.create_index([("token", 1)], unique=True)
+
+
 def register_device_token(db, user_id: str, token: str, platform: str = "ios", environment: str = "production") -> Dict:
-    """Store or update user's device token"""
+    """This device now belongs to this account (and to no other). The app calls it at every launch."""
+    from pymongo.errors import DuplicateKeyError
+    token = (token or "").strip()
+    if not token or len(token) > MAX_TOKEN_LENGTH or platform not in PLATFORMS or environment not in ENVIRONMENTS:
+        return {"success": False, "message": "Invalid device"}
+    record = {"userId": user_id, "platform": platform, "environment": environment, "updatedAt": datetime.utcnow()}
     try:
-        # Step 1: Remove this token from any other user (atomic ownership claim)
-        db.device_tokens.delete_many({
-            "token": token,
-            "userId": {"$ne": user_id}
-        })
-        
-        # Step 2: Upsert for the current user
-        db.device_tokens.update_one(
-            {"userId": user_id},
-            {
-                "$set": {
-                    "token": token,
-                    "platform": platform,
-                    "environment": environment,
-                    "updatedAt": datetime.utcnow()
-                }
-            },
-            upsert=True
-        )
+        try:
+            db.device_tokens.update_one({"token": token}, {"$set": record}, upsert=True)
+        except DuplicateKeyError:          # registered twice at the same moment: now it exists
+            db.device_tokens.update_one({"token": token}, {"$set": record})
+        extra = db.device_tokens.find({"userId": user_id}, {"_id": 1}).sort("updatedAt", -1).skip(MAX_DEVICES_PER_USER)
+        old = [d["_id"] for d in extra]
+        if old:
+            db.device_tokens.delete_many({"_id": {"$in": old}, "userId": user_id})
         return {"success": True, "message": "Token registered"}
     except Exception as e:
-        print(f"Error registering token: {e}")
-        return {"success": False, "message": str(e)}
+        log_push(f"❌ Device {token_tail(token)} of {user_id} not registered: {type(e).__name__}")
+        return {"success": False, "message": "Could not register this device"}
 
 
-def get_user_token(db, user_id: str) -> Optional[str]:
-    """Retrieve device token for a user"""
-    record = db.device_tokens.find_one({"userId": user_id})
-    return record["token"] if record else None
+def unregister_device_token(db, user_id: str, token: str) -> Dict:
+    """Signing out: this device gets no more pushes for this account. Other devices, and a
+    device that another account signed in on meanwhile, are left alone."""
+    removed = remove_dead_token(db, user_id, (token or "").strip())
+    return {"success": True, "removed": removed}
 
 
 def _generate_jwt_token() -> str:
@@ -167,16 +178,24 @@ def token_tail(token) -> str:
 
 
 async def send_push_notification(db, user_id: str, title: str, body: str, data: Dict = None):
-    """Send push notification to a specific user with retry policy."""
+    """Sends to every device of this account at the same time. Success when one of them got it."""
     kind = (data or {}).get("type") or "no type"
-    token_record = db.device_tokens.find_one({"userId": user_id})
-    if not token_record:
+    devices = list(db.device_tokens.find({"userId": user_id}).sort("updatedAt", -1).limit(MAX_DEVICES_PER_USER))
+    if not devices:
         log_push(f"📭 Push not sent ({kind}) to {user_id}: no device token registered")
         return {"success": False, "message": "User has no registered device"}
-    
+    results = await asyncio.gather(*(_send_to_device(db, user_id, d, kind, title, body, data) for d in devices))
+    return next((r for r in results if r["success"]), results[0])
+
+
+async def _send_to_device(db, user_id: str, token_record: Dict, kind: str, title: str, body: str, data: Dict = None) -> Dict:
+    """One device, with retry policy. Never raises for a refused or failed push."""
     token = token_record["token"]
     environment = token_record.get("environment", "production")
     what = f"({kind}) to {user_id}, token {token_tail(token)}"
+    if token_record.get("platform") == "android":
+        log_push(f"📭 Push not sent {what}: Android pushes are not set up yet")
+        return {"success": False, "error": "AndroidNotSupported"}
     
     # Build payload — protect aps from being overwritten
     payload = {
